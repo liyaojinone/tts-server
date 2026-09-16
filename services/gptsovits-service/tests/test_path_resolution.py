@@ -40,3 +40,9 @@ def test_start_script_uses_the_active_virtual_environment_ffmpeg_runtime():
 
     assert '$torchcodecFfmpegDir = if ($usePortableRuntime) {' in start_script
     assert 'Join-Path $serviceRoot ".venv\\ffmpeg"' in start_script
+
+
+def test_start_script_exposes_packaged_nltk_data_to_the_portable_runtime():
+    start_script = (ROOT / "services" / "gptsovits-service" / "start.ps1").read_text(encoding="utf-8")
+
+    assert '$env:NLTK_DATA = Join-Path $serviceRoot ".venv\\nltk_data"' in start_script

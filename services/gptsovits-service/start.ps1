@@ -52,6 +52,7 @@ $env:PYTHONPATH = "$serviceRoot;$sharedProtocolSrc;$sharedKitSrc;$repoDir;$gptPa
 if (Test-Path $torchcodecFfmpegDir) {
     $env:PATH = "$torchcodecFfmpegDir;$env:PATH"
 }
+$env:NLTK_DATA = Join-Path $serviceRoot ".venv\nltk_data"
 $env:GPTSOVITS_MODEL_ID = $modelId
 $env:GPTSOVITS_UPSTREAM_VERSION = $upstreamVersion
 $env:GPTSOVITS_REPO_DIR = $repoDir
