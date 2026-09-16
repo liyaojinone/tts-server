@@ -111,6 +111,13 @@ def test_windows_service_scripts_default_to_the_shared_portable_python_runtime(s
     assert '--packages' in script
 
 
+def test_cosyvoice_start_script_exposes_packaged_ffmpeg_runtime():
+    script = (ROOT / "services" / "cosyvoice-service" / "start.ps1").read_text(encoding="utf-8")
+
+    assert '$ffmpegDir = Join-Path $serviceRoot ".venv\\ffmpeg"' in script
+    assert '$env:PATH = "$ffmpegDir;$env:PATH"' in script
+
+
 def test_windows_provider_configs_do_not_override_the_portable_python_runtime():
     config_dir = ROOT / "bobogen-gateway" / "configs" / "providers"
     windows_configs = list(config_dir.glob("*-windows.yaml"))

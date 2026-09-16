@@ -53,6 +53,7 @@ MODEL_CATALOG = [
         "installation_marker": "runtime/model-install-state/cosyvoice2.json",
         "required_paths": [
             "models/cosyvoice/repo/pretrained_models/CosyVoice2-0.5B",
+            "services/cosyvoice-service/.venv/ffmpeg",
         ],
     },
     {

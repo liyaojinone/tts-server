@@ -146,6 +146,9 @@ def test_cosyvoice_catalog_requires_install_receipt():
     )
     assert "services/gptsovits-service/.venv/ffmpeg" in gptsovits["required_paths"]
 
+    cosyvoice = next(model for model in MODEL_CATALOG if model["id"] == "cosyvoice2")
+    assert "services/cosyvoice-service/.venv/ffmpeg" in cosyvoice["required_paths"]
+
     for model_id in (
         "stable_audio_3_small_sfx",
         "stable_audio_3_small_music",

@@ -14,6 +14,7 @@ $port = if ($env:COSYVOICE_PORT) { [int]$env:COSYVOICE_PORT } else { 5101 }
 $sharedProtocolSrc = Join-Path $workspaceRoot "bobogen-protocol\src"
 $sharedKitSrc = Join-Path $workspaceRoot "bobogen-service-kit\src"
 $thirdPartyDir = Join-Path $repoDir "third_party\Matcha-TTS"
+$ffmpegDir = Join-Path $serviceRoot ".venv\ffmpeg"
 
 if (-not (Test-Path $pythonExe)) {
     throw "Python executable not found: $pythonExe"
@@ -29,6 +30,9 @@ New-Item -ItemType Directory -Force -Path $profileDir | Out-Null
 
 Set-Location $serviceRoot
 $env:PYTHONPATH = "$serviceRoot;$sharedProtocolSrc;$sharedKitSrc;$repoDir;$thirdPartyDir"
+if (Test-Path $ffmpegDir) {
+    $env:PATH = "$ffmpegDir;$env:PATH"
+}
 $env:COSYVOICE_MODEL_ID = $modelId
 $env:COSYVOICE_REPO_DIR = $repoDir
 $env:COSYVOICE_PROFILE_DIR = $profileDir

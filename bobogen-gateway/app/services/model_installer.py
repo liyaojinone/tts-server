@@ -133,6 +133,10 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                     "--index-url",
                     "https://download.pytorch.org/whl/cu128",
                 ],
+                # torchaudio 2.11 delegates audio decoding to TorchCodec.  Pin
+                # the bridge to the version verified with the portable cu128
+                # Torch runtime instead of relying on a machine-level install.
+                ["{python}", "-m", "pip", "install", "torchcodec==0.16.0"],
                 ["{python}", "-m", "pip", "install", "-e", "bobogen-protocol"],
                 ["{python}", "-m", "pip", "install", "-e", "bobogen-service-kit"],
                 ["{python}", "-m", "pip", "install", "-e", "services/cosyvoice-service"],
@@ -145,7 +149,18 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "FunAudioLLM/CosyVoice2-0.5B",
                 "revision": "eec1ae6c79877dbd9379285cf8789c9e0879293d",
                 "target": "models/cosyvoice/repo/pretrained_models/CosyVoice2-0.5B",
-            }
+            },
+            {
+                # TorchCodec loads FFmpeg's shared libraries at runtime; keep
+                # the same portable FFmpeg payload used by the other local
+                # audio services inside CosyVoice's service environment.
+                "kind": "ffmpeg_shared_zip",
+                "url": "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/assets/561416198",
+                "sha256": "0968af68d5b2009c62bf726d6a9530c234bd3e158102823a8e7ee7f799257460",
+                "cache_path": "runtime/model-download-cache/ffmpeg-win64-lgpl-shared-20260913.zip",
+                "target": "services/cosyvoice-service/.venv/ffmpeg",
+                "package_glob": "ffmpeg-*-win64-lgpl-shared",
+            },
         ],
     },
     "f5_tts": {

@@ -526,6 +526,17 @@ def test_cosyvoice_install_plan_provisions_service_environment():
         "openai-whisper==20231117" in command and "--no-build-isolation" in command
         for command in commands
     )
+    # torchaudio 2.11 uses TorchCodec for audio loading; pin the bridge to the
+    # same version already verified with the repository-wide cu128 runtime.
+    assert any(
+        command[:5] == ["{python}", "-m", "pip", "install", "torchcodec==0.16.0"]
+        for command in commands
+    )
+    ffmpeg_resources = [
+        resource for resource in plan["resources"] if resource["kind"] == "ffmpeg_shared_zip"
+    ]
+    assert len(ffmpeg_resources) == 1
+    assert ffmpeg_resources[0]["target"] == "services/cosyvoice-service/.venv/ffmpeg"
     assert plan["installation_marker"].endswith("cosyvoice2.json")
 
 
