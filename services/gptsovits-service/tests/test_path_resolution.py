@@ -38,4 +38,5 @@ def test_ffmpeg_runtime_defaults_to_the_active_virtual_environment():
 def test_start_script_uses_the_active_virtual_environment_ffmpeg_runtime():
     start_script = (ROOT / "services" / "gptsovits-service" / "start.ps1").read_text(encoding="utf-8")
 
-    assert '$torchcodecFfmpegDir = Join-Path (Split-Path -Parent (Split-Path -Parent $pythonExe)) "ffmpeg"' in start_script
+    assert '$torchcodecFfmpegDir = if ($usePortableRuntime) {' in start_script
+    assert 'Join-Path $serviceRoot ".venv\\ffmpeg"' in start_script
