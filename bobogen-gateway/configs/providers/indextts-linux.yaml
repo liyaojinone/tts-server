@@ -23,6 +23,7 @@ runtime:
     INDEXTTS_PROFILE_DIR: ${BOBOGEN_ROOT}/services/index-tts-service/data/profiles
     INDEXTTS_OUTPUT_DIR: ${BOBOGEN_ROOT}/models/index-tts/outputs
     INDEXTTS_USE_FP16: "true"
+    PYTORCH_CUDA_ALLOC_CONF: "garbage_collection_threshold:0.85,max_split_size_mb:128"
     INDEXTTS_USE_CUDA_KERNEL: "true"
     INDEXTTS_USE_DEEPSPEED: "false"
     INDEXTTS_USE_ACCEL: "false"
@@ -41,10 +42,6 @@ capabilities:
   synthesize: true
   clone: true
   stream: false
-voices:
-  - voice_id: index-default
-    name: IndexTTS Default
-    language: [zh, en]
-    description: IndexTTS2 reference-driven synthesis mode
-    tags: [reference, default]
-    metadata: {}
+# 该模型是零样本克隆模型，必须先克隆（提供参考音频）才能合成。
+# 这里不再发布 "默认音色" 这类占位条目，音色一律由 /v1/clone 生成的档案提供。
+voices: []

@@ -3,6 +3,7 @@ from fastapi import FastAPI
 
 from app.config import REPO_ROOT
 from app.routers.clone import router as clone_router
+from app.routers.design import router as design_router
 from app.routers.generate import router as generate_router
 from app.routers.health import router as health_router
 from app.routers.jobs import router as jobs_router
@@ -81,6 +82,7 @@ def create_app() -> FastAPI:
     )
 
     app.include_router(clone_router)
+    app.include_router(design_router)
     app.include_router(generate_router)
     app.include_router(health_router)
     app.include_router(jobs_router)

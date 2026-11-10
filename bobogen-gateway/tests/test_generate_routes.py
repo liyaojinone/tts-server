@@ -28,7 +28,7 @@ def test_models_endpoint_lists_tts_models_from_existing_providers():
     assert "audio/wav" in stable_audio_music["outputs"]
 
 
-def test_model_detail_includes_voices_and_generation_capabilities():
+def test_model_detail_does_not_declare_placeholder_voices():
     from app.main import create_app
 
     app = create_app()
@@ -40,8 +40,166 @@ def test_model_detail_includes_voices_and_generation_capabilities():
     payload = response.json()
     assert payload["id"] == "f5_tts"
     assert payload["tasks"] == ["tts.speech"]
-    assert payload["voices"][0]["voice_id"] == "f5-default"
+    # 零样本克隆模型没有内置说话人：音色必须来自 /v1/clone，不能声明占位音色。
+    assert payload["voices"] == []
     assert payload["capabilities"]["reference_audio"] is True
+
+
+def test_zero_shot_tts_models_declare_no_placeholder_voices():
+    """
+    这五个模型推理时必须有参考音频，早期硬编码的 "默认音色" 只是模型信息卡，
+    选中后合成必然报 requires reference audio。守卫这里防止再被加回来。
+    """
+    from app.main import create_app
+
+    app = create_app()
+    client = TestClient(app)
+
+    retired_ids = {"index-default", "f5-default", "default", "clone", "voxcpm2-default"}
+    for model_id in ("index_tts_2", "cosyvoice2", "f5_tts", "gpt_sovits_v2pro", "voxcpm2"):
+        response = client.get(f"/v1/models/{model_id}")
+        assert response.status_code == 200, model_id
+        payload = response.json()
+        declared = {voice["voice_id"] for voice in payload["voices"]}
+        assert declared == set(), f"{model_id} 不应声明任何内置音色，实际 {declared}"
+        assert not (declared & retired_ids), model_id
+
+
+def test_indextts_model_declares_emotion_capabilities():
+    from app.main import create_app
+
+    app = create_app()
+    client = TestClient(app)
+
+    response = client.get("/v1/models/index_tts_2")
+
+    assert response.status_code == 200
+    capabilities = response.json()["capabilities"]
+    # 文本情感：服务层已把 instruction 翻译成 use_emo_text
+    assert capabilities["instruction"] is True
+
+    # 数值情感：service 层 emotion.py 把标签翻成 8 维向量，客户端走 parameter 通道
+    emotion = capabilities["emotion"]
+    assert emotion["enabled"] is True
+    assert emotion["mode"] == "selection"
+    assert emotion["intensityControl"] is True
+    assert emotion["implementations"] == [
+        "parameter",
+        "emotion_vector",
+        "reference_audio",
+        "voice_emotion_split",
+    ]
+    assert emotion["availableEmotions"] == [
+        "happy",
+        "angry",
+        "sad",
+        "fearful",
+        "disgusted",
+        "melancholic",
+        "surprised",
+        "neutral",
+    ]
+    assert emotion["vector"]["dimension"] == 8
+    assert emotion["vector"]["maxSum"] == 0.8
+    # 强度默认值按实现分档：标签/向量档保持 1.0，参考音频档对齐官方 0.65
+    assert emotion["intensity"]["defaults"] == {
+        "parameter": 1.0,
+        "emotion_vector": 1.0,
+        "reference_audio": 0.65,
+        "voice_emotion_split": 0.65,
+        "instruction": 1.0,
+    }
+
+    # 读音表：服务层按请求临时注入 term_glossary，客户端只下发命中的词条
+    assert capabilities["pronunciationDict"] is True
+    assert capabilities["pronunciation"]["delivery"] == "request-glossary"
+    assert capabilities["pronunciation"]["alphabets"] == ["pinyin"]
+    assert capabilities["pronunciation"]["format"] == "pinyin-tone-digit"
+    assert capabilities["pronunciation"]["case"] == "upper"
+
+
+def test_tts_models_declare_only_reachable_controls():
+    """每条滑杆必须在服务端 handler 里真的有人读，否则界面不该画出来。"""
+    from app.main import create_app
+
+    app = create_app()
+    client = TestClient(app)
+
+    def controls_of(model_id: str) -> dict:
+        response = client.get(f"/v1/models/{model_id}")
+        assert response.status_code == 200
+        return response.json()["capabilities"]["controls"]
+
+    # IndexTTS 的语速/音高/音量靠 index-tts-service 的成品后处理，三项都真实可调
+    index_tts_controls = controls_of("index_tts_2")
+    assert index_tts_controls["speed"]["supported"] is True
+    assert index_tts_controls["speed"]["min"] == 0.5
+    assert index_tts_controls["speed"]["max"] == 2.0
+    assert index_tts_controls["pitch"]["supported"] is True
+    assert index_tts_controls["volume"]["supported"] is True
+
+    # CosyVoice2 / F5-TTS / GPT-SoVITS 只把 speed 传进推理，pitch/volume 没人读
+    for model_id in ("cosyvoice2", "f5_tts", "gpt_sovits_v2pro"):
+        controls = controls_of(model_id)
+        assert controls["speed"]["supported"] is True
+        assert controls["pitch"] == {"supported": False}
+        assert controls["volume"] == {"supported": False}
+
+    # VoxCPM2 的 generate() 不接受任何速度类参数
+    voxcpm_controls = controls_of("voxcpm2")
+    assert voxcpm_controls["speed"] == {"supported": False}
+    assert voxcpm_controls["pitch"] == {"supported": False}
+    assert voxcpm_controls["volume"] == {"supported": False}
+
+
+def test_tts_instruction_declared_only_where_handler_reads_it():
+    from app.main import create_app
+
+    app = create_app()
+    client = TestClient(app)
+
+    assert client.get("/v1/models/index_tts_2").json()["capabilities"]["instruction"] is True
+    assert client.get("/v1/models/voxcpm2").json()["capabilities"]["instruction"] is True
+    # CosyVoice / F5 / GPT-SoVITS 的 handler 不读 instruction，声明了就是假入口
+    for model_id in ("cosyvoice2", "f5_tts", "gpt_sovits_v2pro"):
+        response = client.get(f"/v1/models/{model_id}")
+        assert response.json()["capabilities"]["instruction"] is False
+
+
+def test_voxcpm_model_declares_freeform_instruction_languages_and_ultimate_cloning():
+    """VoxCPM2 的 instruction 是自由文本风格前缀，语言/采样率必须按引擎真实能力声明。"""
+    from app.main import create_app
+
+    app = create_app()
+    client = TestClient(app)
+
+    response = client.get("/v1/models/voxcpm2")
+
+    assert response.status_code == 200
+    capabilities = response.json()["capabilities"]
+
+    # 服务层把描述去掉括号后拼成 "(描述)文本"，不是标签选择
+    assert capabilities["instructionMode"] == "freeform"
+    assert len(capabilities["instructionExamples"]) >= 3
+    # 引擎支持 30 语种 + 9 种中文方言，这里只下发客户端 LanguageType 认识的交集
+    assert {"zh", "en", "ko", "yue"}.issubset(set(capabilities["languages"]))
+    # VoxCPM2 原生 48kHz，客户端不该再按 32kHz 兜底重采样
+    assert capabilities["sampleRate"] == 48000
+    # 对应 parameters.extra.use_prompt_as_reference（参考音频 + 转写文本）
+    assert capabilities["ultimateCloning"] is True
+    # 引擎没有情感参数，风格只走 instruction，不能长出假的情感选择器
+    assert "emotion" not in capabilities
+
+    # 这些是 VoxCPM2 专属字段，别的 TTS 模型不该跟着声明
+    index_tts_capabilities = client.get("/v1/models/index_tts_2").json()["capabilities"]
+    for key in (
+        "instructionMode",
+        "instructionExamples",
+        "languages",
+        "sampleRate",
+        "ultimateCloning",
+    ):
+        assert key not in index_tts_capabilities, key
 
 
 def test_stable_audio3_model_detail_describes_audio_generation():

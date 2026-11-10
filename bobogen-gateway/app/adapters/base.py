@@ -3,6 +3,7 @@ import json as _json
 
 import httpx
 
+from app.core.exceptions import ProviderRequestError
 from app.schemas.generate import GenerateRequest
 from app.schemas.synthesize import UnifiedSynthesizeRequest
 from app.schemas.voice import VoiceResponse, VoicesResponse
@@ -83,7 +84,20 @@ class BaseProviderAdapter:
                 response = await client.request(mapped.method, mapped.path, data=data, files=files)
             else:
                 response = await client.request(mapped.method, mapped.path, json=mapped.json)
-            response.raise_for_status()
+            if response.status_code >= 400:
+                upstream_body = (response.text or "").strip()
+                upstream_status = response.status_code
+                raise ProviderRequestError(
+                    f"模型服务返回 HTTP {upstream_status}: {upstream_body[:400] or '无响应体'}",
+                    details={
+                        "provider_id": provider.provider_id,
+                        "upstream_status": upstream_status,
+                        "upstream_body": upstream_body[:800],
+                        "upstream_path": mapped.path,
+                    },
+                    # 4xx 是调用参数/格式问题，原样透传；5xx 视为上游不可用
+                    status_code=upstream_status if upstream_status < 500 else 502,
+                )
         return AudioResult(
             content=response.content,
             content_type=response.headers.get("content-type", "application/octet-stream"),
@@ -112,4 +126,42 @@ class BaseProviderAdapter:
             }
             response = await client.post("/v1/clone", files=files, data=data)
             response.raise_for_status()
+        return response.json()
+
+    async def design(
+        self,
+        provider,
+        *,
+        name: str,
+        instruction: str,
+        language: str = "zh",
+        base_voice_id: str | None = None,
+        parameters: dict | None = None,
+    ):
+        """代理 voice design。服务层 /v1/design 收 JSON（DesignRequest）：
+        {base_voice_id, name, parameters:{instruction, language, ...}}。"""
+        merged_parameters = dict(parameters or {})
+        merged_parameters.setdefault("instruction", instruction)
+        merged_parameters.setdefault("language", language)
+        async with httpx.AsyncClient(base_url=provider.network.base_url, timeout=60.0, trust_env=False) as client:
+            response = await client.post(
+                "/v1/design",
+                json={
+                    "base_voice_id": base_voice_id,
+                    "name": name,
+                    "parameters": merged_parameters,
+                },
+            )
+            if response.status_code >= 400:
+                upstream_body = (response.text or "").strip()
+                raise ProviderRequestError(
+                    f"模型服务声音设计失败 HTTP {response.status_code}: {upstream_body[:400] or '无响应体'}",
+                    details={
+                        "provider_id": provider.provider_id,
+                        "upstream_status": response.status_code,
+                        "upstream_body": upstream_body[:800],
+                        "upstream_path": "/v1/design",
+                    },
+                    status_code=response.status_code if response.status_code < 500 else 502,
+                )
         return response.json()

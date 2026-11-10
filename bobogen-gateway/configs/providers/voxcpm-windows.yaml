@@ -36,11 +36,8 @@ capabilities:
   voices: true
   synthesize: true
   clone: true
+  design: true
   stream: false
-voices:
-  - voice_id: voxcpm2-default
-    name: VoxCPM2 Default
-    language: [zh, en, ja, ko]
-    description: VoxCPM2 instruction-first synthesis mode
-    tags: [default, design]
-    metadata: {}
+# 该模型是零样本克隆模型，必须先克隆（提供参考音频）才能合成。
+# 这里不再发布 "默认音色" 这类占位条目，音色一律由 /v1/clone 生成的档案提供。
+voices: []

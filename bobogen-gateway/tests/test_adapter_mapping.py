@@ -75,6 +75,58 @@ def test_qwen3_adapter_preserves_provider_error_message_and_status(monkeypatch):
     assert exc.value.details["provider_error_code"] == "UNSUPPORTED_TASK"
 
 
+def test_base_adapter_wraps_upstream_error_status_with_body(monkeypatch):
+    import app.adapters.base as base_module
+    from app.adapters.indextts import IndexTTSAdapter
+    from app.core.exceptions import ProviderRequestError
+
+    class FakeResponse:
+        status_code = 400
+
+        # 上游真实返回体：index-tts-service 只接受 wav
+        text = "Internal Server Error"
+
+        content = b""
+        headers = {"content-type": "text/plain"}
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def request(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(base_module.httpx, "AsyncClient", FakeAsyncClient)
+    adapter = IndexTTSAdapter()
+    provider = SimpleNamespace(
+        provider_id="index_tts_2",
+        runtime=SimpleNamespace(request_timeout_ms=1000),
+        network=SimpleNamespace(base_url="http://127.0.0.1:5104"),
+    )
+    request = UnifiedSynthesizeRequest(
+        text="你好",
+        voice_id="index-default",
+        language="zh",
+        parameters=SynthesizeParameters(),
+        output=OutputOptions(format="mp3", sample_rate=24000),
+    )
+
+    with pytest.raises(ProviderRequestError) as exc:
+        asyncio.run(adapter.synthesize(provider, request))
+
+    assert exc.value.code == "PROVIDER_REQUEST_FAILED"
+    assert exc.value.status_code == 400
+    assert exc.value.details["upstream_status"] == 400
+    assert exc.value.details["upstream_body"] == "Internal Server Error"
+    assert exc.value.details["provider_id"] == "index_tts_2"
+
+
 def test_speaker_diarization_adapter_routes_task_to_diarize_endpoint():
     from app.adapters.speaker_diarization import SpeakerDiarizationAdapter
 

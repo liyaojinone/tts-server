@@ -44,4 +44,5 @@ def test_openapi_keeps_legacy_provider_routes_visible():
     assert "/{provider_id}/v1/voices" in paths
     assert "/{provider_id}/v1/synthesize" in paths
     assert "/{provider_id}/v1/clone" in paths
+    assert "/{provider_id}/v1/design" in paths
     assert paths["/{provider_id}/v1/synthesize"]["post"]["tags"] == ["04 Legacy Provider 旧接口"]

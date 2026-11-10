@@ -36,7 +36,8 @@ def test_voices_alias_route():
     response = client.get("/f5_tts/v1/voices")
 
     assert response.status_code == 200
-    assert response.json()["total"] == 1
+    # F5-TTS 是零样本克隆模型，未声明占位音色；目录由克隆档案动态生成。
+    assert response.json()["total"] == 0
 
 
 def test_provider_start_returns_external_compose_hint():
