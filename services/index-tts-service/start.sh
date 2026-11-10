@@ -25,6 +25,8 @@ export INDEXTTS_MODEL_DIR="${MODEL_DIR}"
 export INDEXTTS_PROFILE_DIR="${PROFILE_DIR}"
 export INDEXTTS_OUTPUT_DIR="${OUTPUT_DIR}"
 export INDEXTTS_USE_FP16="true"
+# 抑制长句激活值造成的显存碎片（Windows 不支持 expandable_segments，统一用 GC 阈值方案）
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-garbage_collection_threshold:0.85,max_split_size_mb:128}"
 export INDEXTTS_USE_CUDA_KERNEL="true"
 export INDEXTTS_USE_DEEPSPEED="false"
 export INDEXTTS_USE_ACCEL="false"
