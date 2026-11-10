@@ -26,6 +26,11 @@ HF_REPO_ID_BY_MODEL_ID = {
     "stable_audio_3_small_music": "stabilityai/stable-audio-3-small-music",
     "stable_audio_3_medium": "stabilityai/stable-audio-3-medium",
 }
+HF_REVISION_BY_REPO_ID = {
+    "stabilityai/stable-audio-3-small-sfx": "ae12755283df9d62ca39a9b050a39a0b607b8c20",
+    "stabilityai/stable-audio-3-small-music": "0fef1392cd842149a2b6d445e181c97608faac06",
+    "stabilityai/stable-audio-3-medium": "27b5a21b791b1b033d193a9e1e3ce78493f102f9",
+}
 DEFAULT_SAMPLE_RATE = 44100
 TOKENIZER_FILENAMES = [
     "t5gemma-b-b-ul2/config.json",
@@ -307,6 +312,14 @@ class StableAudio3Handler:
             prompt=prompt,
             negative_prompt=request.parameters.get("negative_prompt"),
             duration=duration,
+            # 训练使用整数秒条件；保留原 duration，让上游按请求的精确长度裁剪。
+            conditioning=[{"prompt": prompt, "seconds_total": math.ceil(duration)}]
+            * int(request.parameters.get("batch_size", 1)),
+            negative_conditioning=[{
+                "prompt": request.parameters["negative_prompt"],
+                "seconds_total": math.ceil(duration),
+            }] * int(request.parameters.get("batch_size", 1))
+            if request.parameters.get("negative_prompt") else None,
             steps=int(request.parameters.get("steps", 8)),
             cfg_scale=float(request.parameters.get("cfg_scale", 1.0)),
             seed=int(request.parameters.get("seed", -1)),
@@ -554,12 +567,17 @@ class StableAudio3Handler:
                 )
             return StableAudio3ModelFiles(config_path, checkpoint_path, tokenizer_dir)
 
-        config_path = Path(hf_hub_download(repo_id=self.hf_repo_id, filename="model_config.json"))
-        checkpoint_path = Path(hf_hub_download(repo_id=self.hf_repo_id, filename="model.safetensors"))
+        # Match the installer's pinned snapshot instead of following remote main.
+        download_kwargs = {"repo_id": self.hf_repo_id}
+        if self.hf_repo_id in HF_REVISION_BY_REPO_ID:
+            download_kwargs["revision"] = HF_REVISION_BY_REPO_ID[self.hf_repo_id]
+            download_kwargs["local_files_only"] = True
+        config_path = Path(hf_hub_download(**download_kwargs, filename="model_config.json"))
+        checkpoint_path = Path(hf_hub_download(**download_kwargs, filename="model.safetensors"))
         tokenizer_dir = config_path.parent / "t5gemma-b-b-ul2"
         if not tokenizer_dir.exists():
             for filename in TOKENIZER_FILENAMES:
-                hf_hub_download(repo_id=self.hf_repo_id, filename=filename)
+                hf_hub_download(**download_kwargs, filename=filename)
         return StableAudio3ModelFiles(config_path, checkpoint_path, tokenizer_dir)
 
     def _audio_result(self, content: bytes, sample_rate: int, duration_seconds: float) -> dict:

@@ -147,16 +147,8 @@ class F5TTSHandler:
         ).model_dump()
 
     async def list_voices(self, language=None, page=1, page_size=100):
-        voices = [
-            Voice(
-                voice_id="f5-default",
-                name="F5 Default",
-                language=["zh", "en"],
-                description="Reference-driven F5-TTS voice mode",
-                tags=["reference", "default"],
-                metadata={},
-            )
-        ]
+        # F5-TTS 是零样本克隆模型，没有权重内置说话人；占位音色 "f5-default" 已下线。
+        voices: list[Voice] = []
         for profile in self.profile_store.list():
             if language and profile.get("language") and profile["language"] != language:
                 continue

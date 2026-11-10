@@ -1,6 +1,7 @@
 from pathlib import Path
 import json
 import os
+import re
 import sys
 import tempfile
 
@@ -196,20 +197,8 @@ class VoxCPMHandler:
         return {"status": "ready", "model": "VoxCPM2", "version": self.model_id}
 
     async def list_voices(self, language=None, page=1, page_size=100):
-        voices = [
-            Voice(
-                voice_id="voxcpm2-default",
-                name="VoxCPM2 Default",
-                language=["zh", "en", "ja", "ko"],
-                description="Instruction-first VoxCPM2 synthesis mode",
-                tags=["default", "design"],
-                metadata={
-                    "model_id": self.model_id,
-                    "repo_dir": str(self.repo_dir),
-                    "model_dir": str(self.model_dir),
-                },
-            )
-        ]
+        # VoxCPM2 的声音设计走 /v1/design 自己建档案，不再用 "voxcpm2-default" 占位音色。
+        voices: list[Voice] = []
         for profile in self.clone_store.list():
             if language and profile.get("language") and profile["language"] != language:
                 continue
@@ -304,7 +293,59 @@ class VoxCPMHandler:
             self.last_error = None
         return self.model
 
+    @staticmethod
+    def _optional_int(extra: dict, key: str, default=None):
+        """读取 extra 里的整数参数；None 与空字符串视为未提供。"""
+        value = extra.get(key)
+        if value is None or value == "":
+            return default
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} must be an integer")
+
+    @staticmethod
+    def _optional_float(extra: dict, key: str, default=None):
+        value = extra.get(key)
+        if value is None or value == "":
+            return default
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} must be a number")
+
+    @staticmethod
+    def _optional_bool(extra: dict, key: str, default=False) -> bool:
+        value = extra.get(key)
+        if value is None or value == "":
+            return default
+        if isinstance(value, bool):
+            return value
+        return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+    def _resolve_generation_options(self, extra: dict) -> dict:
+        """
+        把 parameters.extra 里的 VoxCPM2 生成参数翻译成 generate() 实参。
+
+        官方 core.py 的 _generate 接受 cfg_value / inference_timesteps / min_len /
+        max_len / normalize / denoise / retry_badcase* / seed，这里逐个透传，
+        避免出现「客户端能填、服务端丢弃」的第二类缺口。
+        """
+        return {
+            "cfg_value": self._optional_float(extra, "cfg_value", 2.0),
+            "inference_timesteps": self._optional_int(extra, "inference_timesteps", 10),
+            "min_len": self._optional_int(extra, "min_len", 2),
+            "max_len": self._optional_int(extra, "max_len", 4096),
+            "normalize": self._optional_bool(extra, "normalize", False),
+            "denoise": self._optional_bool(extra, "denoise", False),
+            "retry_badcase": self._optional_bool(extra, "retry_badcase", True),
+            "retry_badcase_max_times": self._optional_int(extra, "retry_badcase_max_times", 3),
+            "retry_badcase_ratio_threshold": self._optional_float(extra, "retry_badcase_ratio_threshold", 6.0),
+            "seed": self._optional_int(extra, "seed"),
+        }
+
     async def synthesize(self, request, reference_audio=None, reference_text=None):
+        extra = request.parameters.extra or {}
         clone_profile = None
         design_profile = None
         has_reference_audio = request.parameters.reference_audio or reference_audio is not None
@@ -320,9 +361,11 @@ class VoxCPMHandler:
             reference_text
             or request.parameters.reference_text
             or (clone_profile or {}).get("reference_text")
-            or request.parameters.extra.get("prompt_text")
+            or extra.get("prompt_text")
         )
+        prompt_text = str(prompt_text).strip() if prompt_text else None
         instruction = request.parameters.instruction or (design_profile or {}).get("instruction")
+        instruction = str(instruction).strip() if instruction else ""
         language = request.language or (design_profile or {}).get("language") or (clone_profile or {}).get("language") or "zh"
         mode = "clone" if (ref_audio_path or clone_profile or reference_audio is not None) else "design"
         cleanup_path = None
@@ -337,10 +380,51 @@ class VoxCPMHandler:
         if request.output.format != "wav":
             raise ValueError("unsupported format")
 
+        options = self._resolve_generation_options(extra)
+        use_prompt_as_reference = self._optional_bool(extra, "use_prompt_as_reference", False)
+
+        # Ultimate Cloning（官方 CLI 的 --prompt-text 模式）：参考音频 + 其转写文本走续说通道。
+        # 官方 app.py 在 prompt_text 模式下禁用 control，两者同时下发没有意义，直接拒绝而不是静默丢弃。
+        if use_prompt_as_reference:
+            if not ref_audio_path:
+                raise ValueError("use_prompt_as_reference requires reference audio")
+            if not prompt_text:
+                raise ValueError("use_prompt_as_reference requires prompt_text")
+            if instruction:
+                raise ValueError("instruction cannot be combined with use_prompt_as_reference")
+        elif instruction:
+            # 官方 app.py 会先去掉括号再拼 (描述) 前缀，避免描述自带的括号破坏控制标记。
+            instruction = re.sub(r"[()（）]", "", instruction).strip()
+
+        if not instruction and mode == "design":
+            raise ValueError("VoxCPM2 voice design requires instruction")
+
+        warnings: list[str] = []
+        model = None
+        if not self.test_mode:
+            model = self._ensure_model()
+            # denoise 只有服务端加载了降噪模型才生效（core.py: `if denoise and self.denoiser is not None`），
+            # 否则官方会静默忽略；这里用响应头显式说明，避免用户以为降噪起作用了。
+            if options["denoise"] and getattr(model, "denoiser", None) is None:
+                warnings.append("denoise-unavailable")
+
+        native_sample_rate = int(getattr(getattr(model, "tts_model", None), "sample_rate", 0) or 0)
+        sample_rate = native_sample_rate or int(request.output.sample_rate or 48000)
+        instruction_mode = (
+            "prompt-text" if use_prompt_as_reference else ("prefix" if instruction else "none")
+        )
+
         if self.test_mode:
             headers = {
+                "X-Language": language,
+                "X-Sample-Rate": str(sample_rate),
                 "X-Audio-Duration": "1.0",
                 "X-Debug-Mode": mode,
+                "X-Debug-Seed": "" if options["seed"] is None else str(options["seed"]),
+                "X-Debug-Max-Len": str(options["max_len"]),
+                "X-Debug-Min-Len": str(options["min_len"]),
+                "X-Debug-Denoise-Requested": "1" if options["denoise"] else "0",
+                "X-Debug-Instruction-Mode": instruction_mode,
             }
             if ref_audio_path:
                 headers["X-Debug-Reference-Audio"] = str(ref_audio_path)
@@ -359,25 +443,20 @@ class VoxCPMHandler:
                 headers["X-Debug-Instruction-Source"] = (
                     "request" if request.parameters.instruction else "profile" if design_profile else "request"
                 )
+            if warnings:
+                headers["X-Warning"] = "; ".join(warnings)
             return {"content": b"RIFF", "content_type": "audio/wav", "headers": headers}
 
-        if not instruction and mode == "design":
-            raise ValueError("VoxCPM2 voice design requires instruction")
-
-        model = self._ensure_model()
         text = request.text
         if instruction:
             text = f"({instruction}){text}"
 
         wav = model.generate(
             text=text,
-            prompt_wav_path=(ref_audio_path if request.parameters.extra.get("use_prompt_as_reference") else None),
-            prompt_text=prompt_text if request.parameters.extra.get("use_prompt_as_reference") else None,
+            prompt_wav_path=ref_audio_path if use_prompt_as_reference else None,
+            prompt_text=prompt_text if use_prompt_as_reference else None,
             reference_wav_path=ref_audio_path,
-            cfg_value=float(request.parameters.extra.get("cfg_value", 2.0)),
-            inference_timesteps=int(request.parameters.extra.get("inference_timesteps", 10)),
-            normalize=bool(request.parameters.extra.get("normalize", False)),
-            denoise=bool(request.parameters.extra.get("denoise", False)),
+            **options,
         )
 
         import soundfile as sf
@@ -386,7 +465,7 @@ class VoxCPMHandler:
             output_path = temp_output.name
 
         try:
-            sf.write(output_path, wav, getattr(model.tts_model, "sample_rate", request.output.sample_rate or 48000))
+            sf.write(output_path, wav, sample_rate)
             content = Path(output_path).read_bytes()
         finally:
             if Path(output_path).exists():
@@ -394,4 +473,13 @@ class VoxCPMHandler:
             if cleanup_path and Path(cleanup_path).exists():
                 os.unlink(cleanup_path)
 
-        return {"content": content, "content_type": "audio/wav", "headers": {"X-Language": language}}
+        headers = {
+            "X-Language": language,
+            "X-Sample-Rate": str(sample_rate),
+            "X-Audio-Duration": f"{len(wav) / float(sample_rate):.3f}",
+        }
+        if options["seed"] is not None:
+            headers["X-Seed"] = str(options["seed"])
+        if warnings:
+            headers["X-Warning"] = "; ".join(warnings)
+        return {"content": content, "content_type": "audio/wav", "headers": headers}

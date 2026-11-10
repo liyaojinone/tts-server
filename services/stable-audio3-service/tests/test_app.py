@@ -1,4 +1,59 @@
 from fastapi.testclient import TestClient
+import pytest
+
+
+@pytest.mark.parametrize("duration", [0.9, 2.2, 3.0])
+def test_generation_uses_integer_condition_and_preserves_exact_duration(monkeypatch, duration):
+    import math
+    from types import SimpleNamespace
+    import numpy as np
+    from app.handler import StableAudio3Handler
+    from bobogen_protocol.models import GenerateRequest
+
+    calls = []
+
+    def generate(**kwargs):
+        calls.append(kwargs)
+        return np.zeros((1, 2, int(kwargs["duration"] * 44100)), dtype=np.float32)
+
+    handler = StableAudio3Handler()
+    handler.test_mode = False
+    monkeypatch.setattr(handler, "_load_model", lambda: SimpleNamespace(
+        generate=generate, model=SimpleNamespace(sample_rate=44100)))
+    handler.generate(GenerateRequest(
+        model=handler.model_id, task="audio.generate", input={"prompt": "wooden door"},
+        parameters={"duration": duration, "negative_prompt": "music"},
+        output={"format": "wav", "sample_rate": 44100}))
+
+    assert calls[0]["duration"] == duration
+    assert calls[0]["conditioning"] == [{"prompt": "wooden door", "seconds_total": math.ceil(duration)}]
+    assert calls[0]["negative_conditioning"] == [{"prompt": "music", "seconds_total": math.ceil(duration)}]
+
+
+@pytest.mark.parametrize("model_name,revision", [
+    ("small-sfx", "ae12755283df9d62ca39a9b050a39a0b607b8c20"),
+    ("small-music", "0fef1392cd842149a2b6d445e181c97608faac06"),
+    ("medium", "27b5a21b791b1b033d193a9e1e3ce78493f102f9"),
+])
+def test_stable_audio3_resolves_installed_snapshot_without_following_main(monkeypatch, tmp_path, model_name, revision):
+    from app.handler import StableAudio3Handler, TOKENIZER_FILENAMES
+
+    monkeypatch.delenv("STABLE_AUDIO3_MODEL_DIR", raising=False)
+    monkeypatch.setenv("STABLE_AUDIO3_HF_REPO_ID", f"stabilityai/stable-audio-3-{model_name}")
+    calls = []
+
+    def download(**kwargs):
+        calls.append(kwargs)
+        return str(tmp_path / revision / kwargs["filename"])
+
+    files = StableAudio3Handler()._resolve_model_files(download)
+
+    assert files.checkpoint_path == tmp_path / revision / "model.safetensors"
+    assert [call["filename"] for call in calls] == ["model_config.json", "model.safetensors", *TOKENIZER_FILENAMES]
+    for call in calls:
+        assert call["repo_id"] == f"stabilityai/stable-audio-3-{model_name}"
+        assert call["revision"] == revision
+        assert call["local_files_only"] is True
 
 
 def test_stable_audio3_handler_uses_local_model_dir(monkeypatch, tmp_path):

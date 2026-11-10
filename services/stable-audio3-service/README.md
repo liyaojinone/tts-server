@@ -2,6 +2,8 @@
 
 Protocol service for `stabilityai/stable-audio-3-small-sfx` through the BoboVox unified generation API.
 
+生成时向上取整模型的秒数条件，与训练时的整数秒条件一致，避免小数时长引起满幅噪声。请求时长仍保留小数；默认在生成后裁回请求长度。例如请求 0.9 秒时使用 1 秒条件，返回 0.9 秒音频。此处理同样适用于音效、环境和音乐，不需要修改提示词。
+
 ## Source Layout
 
 The official source repository is expected at:

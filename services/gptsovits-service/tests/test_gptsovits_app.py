@@ -19,7 +19,8 @@ def test_gptsovits_app_exposes_protocol_routes():
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
     assert voices.status_code == 200
-    assert voices.json()["total"] >= 1
+    # 零样本克隆模型没有内置说话人：列表只能由克隆档案构成，不能有占位音色。
+    assert all(voice["voice_id"] != "default" for voice in voices.json()["voices"])
 
 
 def test_gptsovits_health_reports_versioned_model_id():

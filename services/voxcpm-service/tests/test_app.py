@@ -1,6 +1,8 @@
-from fastapi.testclient import TestClient
 import asyncio
+import json
+
 import pytest
+from fastapi.testclient import TestClient
 
 
 def test_voxcpm_app_exposes_protocol_routes():
@@ -15,7 +17,8 @@ def test_voxcpm_app_exposes_protocol_routes():
     assert health.status_code == 200
     assert health.json()["status"] == "ok"
     assert voices.status_code == 200
-    assert voices.json()["total"] >= 1
+    # 零样本克隆模型没有内置说话人：列表只能由克隆档案构成，不能有占位音色。
+    assert all(voice["voice_id"] != "voxcpm2-default" for voice in voices.json()["voices"])
 
 
 def test_voxcpm_health_reports_versioned_model_id():
@@ -233,6 +236,171 @@ def test_voxcpm_synthesize_uses_designed_voice_profile_when_instruction_is_omitt
     assert response.headers["x-debug-mode"] == "design"
     assert response.headers["x-debug-instruction-length"] == str(len("成熟男声，沉稳，适合新闻播报"))
     assert response.headers["x-debug-instruction-source"] == "profile"
+
+
+def test_voxcpm_synthesize_forwards_seed_and_max_len_options():
+    from app.main import create_app
+
+    client = TestClient(create_app(test_mode=True))
+    response = client.post(
+        "/v1/synthesize",
+        json={
+            "text": "参数透传测试。",
+            "voice_id": "voxcpm2-default",
+            "language": "zh",
+            "parameters": {
+                "instruction": "温柔的女声",
+                "extra": {"seed": 1234, "max_len": 2048},
+            },
+            "output": {"format": "wav"},
+        },
+    )
+
+    assert response.status_code == 200
+    # extra 里的生成参数必须真的进 generate()，test_mode 用 debug 头证明透传成功
+    assert response.headers["x-debug-seed"] == "1234"
+    assert response.headers["x-debug-max-len"] == "2048"
+
+
+def test_voxcpm_synthesize_strips_parentheses_before_prefix_instruction():
+    from app.main import create_app
+
+    client = TestClient(create_app(test_mode=True))
+    response = client.post(
+        "/v1/synthesize",
+        json={
+            "text": "你好。",
+            "voice_id": "voxcpm2-default",
+            "language": "zh",
+            "parameters": {"instruction": "(温柔的女声)你好"},
+            "output": {"format": "wav"},
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["x-debug-instruction-mode"] == "prefix"
+    # 官方会先去掉描述自带的括号再拼 (描述)文本，长度按去括号后的文本算
+    assert response.headers["x-debug-instruction-length"] == str(len("温柔的女声你好"))
+
+
+def test_voxcpm_ultimate_cloning_requires_reference_audio():
+    from app.main import create_app
+
+    client = TestClient(create_app(test_mode=True))
+    response = client.post(
+        "/v1/synthesize",
+        json={
+            "text": "你好。",
+            "voice_id": "voxcpm2-default",
+            "language": "zh",
+            "parameters": {"extra": {"use_prompt_as_reference": True}},
+            "output": {"format": "wav"},
+        },
+    )
+
+    assert response.status_code == 400
+    assert "use_prompt_as_reference requires reference audio" in response.json()["error"]["message"]
+
+
+def test_voxcpm_ultimate_cloning_requires_prompt_text():
+    from app.main import create_app
+
+    client = TestClient(create_app(test_mode=True))
+    response = client.post(
+        "/v1/synthesize",
+        files={"reference_audio": ("ref.wav", b"RIFFdemo", "audio/wav")},
+        data={
+            "request": json.dumps(
+                {
+                    "text": "你好。",
+                    "voice_id": "voxcpm2-default",
+                    "language": "zh",
+                    "parameters": {"extra": {"use_prompt_as_reference": True}},
+                    "output": {"format": "wav"},
+                }
+            )
+        },
+    )
+
+    assert response.status_code == 400
+    assert "use_prompt_as_reference requires prompt_text" in response.json()["error"]["message"]
+
+
+def test_voxcpm_ultimate_cloning_rejects_instruction():
+    from app.main import create_app
+
+    client = TestClient(create_app(test_mode=True))
+    response = client.post(
+        "/v1/synthesize",
+        files={"reference_audio": ("ref.wav", b"RIFFdemo", "audio/wav")},
+        data={
+            "request": json.dumps(
+                {
+                    "text": "你好。",
+                    "voice_id": "voxcpm2-default",
+                    "language": "zh",
+                    "parameters": {
+                        "instruction": "温柔的女声",
+                        "reference_text": "参考音频的转写文本",
+                        "extra": {"use_prompt_as_reference": True},
+                    },
+                    "output": {"format": "wav"},
+                }
+            )
+        },
+    )
+
+    assert response.status_code == 400
+    assert "instruction cannot be combined with use_prompt_as_reference" in response.json()["error"]["message"]
+
+
+def test_voxcpm_ultimate_cloning_uses_prompt_text_mode():
+    from app.main import create_app
+
+    client = TestClient(create_app(test_mode=True))
+    response = client.post(
+        "/v1/synthesize",
+        files={"reference_audio": ("ref.wav", b"RIFFdemo", "audio/wav")},
+        data={
+            "request": json.dumps(
+                {
+                    "text": "你好。",
+                    "voice_id": "voxcpm2-default",
+                    "language": "zh",
+                    "parameters": {
+                        "reference_text": "参考音频的转写文本",
+                        "extra": {"use_prompt_as_reference": True},
+                    },
+                    "output": {"format": "wav"},
+                }
+            )
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["x-debug-mode"] == "clone"
+    assert response.headers["x-debug-instruction-mode"] == "prompt-text"
+
+
+def test_voxcpm_synthesize_test_mode_reports_native_48khz_sample_rate():
+    from app.main import create_app
+
+    client = TestClient(create_app(test_mode=True))
+    response = client.post(
+        "/v1/synthesize",
+        json={
+            "text": "采样率测试。",
+            "voice_id": "voxcpm2-default",
+            "language": "zh",
+            "parameters": {"instruction": "温柔的女声"},
+            "output": {"format": "wav"},
+        },
+    )
+
+    assert response.status_code == 200
+    # 客户端不指定 sample_rate 时按 VoxCPM2 原生的 48kHz 兜底，而不是旧的 32kHz
+    assert response.headers["x-sample-rate"] == "48000"
+    assert response.headers["x-audio-duration"] == "1.0"
 
 
 def test_voxcpm_startup_preloads_model_when_not_in_test_mode(tmp_path, monkeypatch):
