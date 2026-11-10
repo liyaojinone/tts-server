@@ -89,7 +89,11 @@ function Invoke-NativeMode {
                 try { Invoke-RestMethod -Method Post "http://127.0.0.1:$Port/v1/providers/$provider/stop" | Out-Null } catch {}
             }
             Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
-                Where-Object { $_.CommandLine -like "*uvicorn app.main:create_app*" } |
+                Where-Object {
+                    $_.ExecutablePath -eq $gatewayPython -and
+                    $_.CommandLine -match '--module\s+uvicorn\s+--\s+app\.main:create_app(?:\s|$)' -and
+                    $_.CommandLine -match "--port\s+$Port(?:\s|$)"
+                } |
                 ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
             return
         }

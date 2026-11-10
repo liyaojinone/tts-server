@@ -139,3 +139,39 @@ def test_gateway_pins_mcp_to_the_supported_major_version():
     pyproject = (ROOT / "bobogen-gateway" / "pyproject.toml").read_text(encoding="utf-8")
 
     assert '"mcp<2"' in pyproject
+
+
+def test_windows_stop_targets_only_current_installation_gateway_and_port():
+    import base64
+    import json
+    import shutil
+    import subprocess
+
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    if powershell is None:
+        pytest.skip("PowerShell is required to execute the Windows stop script")
+    script_path = str(ROOT / "start.ps1").replace("'", "''")
+    harness = r'''
+$testRoot = Split-Path -Parent '__SCRIPT__'
+$testPython = Join-Path $testRoot 'runtime\python\cp311\python.exe'
+$script:stoppedIds = @()
+function Invoke-RestMethod { param($Method, $Uri) }
+function Get-CimInstance {
+    param($ClassName, $Filter)
+    @(
+        [pscustomobject]@{ ProcessId = 101; ExecutablePath = $testPython; CommandLine = '--module uvicorn -- app.main:create_app --factory --port 6006' },
+        [pscustomobject]@{ ProcessId = 102; ExecutablePath = $testPython; CommandLine = '--module uvicorn -- app.main:create_app --factory --port 60060' },
+        [pscustomobject]@{ ProcessId = 103; ExecutablePath = 'C:\other\python.exe'; CommandLine = '--module uvicorn -- app.main:create_app --factory --port 6006' },
+        [pscustomobject]@{ ProcessId = 104; ExecutablePath = $testPython; CommandLine = '--module uvicorn -- other.app:create_app --factory --port 6006' }
+    )
+}
+function Stop-Process { param($Id, [switch]$Force) $script:stoppedIds += $Id }
+. '__SCRIPT__' -Stop -Port 6006
+ConvertTo-Json -InputObject @($script:stoppedIds) -Compress
+'''.replace("__SCRIPT__", script_path)
+    encoded = base64.b64encode(harness.encode("utf-16le")).decode("ascii")
+    result = subprocess.run(
+        [powershell, "-NoProfile", "-EncodedCommand", encoded],
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    assert json.loads(result.stdout.strip()) == [101]
