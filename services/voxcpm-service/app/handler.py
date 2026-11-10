@@ -196,20 +196,8 @@ class VoxCPMHandler:
         return {"status": "ready", "model": "VoxCPM2", "version": self.model_id}
 
     async def list_voices(self, language=None, page=1, page_size=100):
-        voices = [
-            Voice(
-                voice_id="voxcpm2-default",
-                name="VoxCPM2 Default",
-                language=["zh", "en", "ja", "ko"],
-                description="Instruction-first VoxCPM2 synthesis mode",
-                tags=["default", "design"],
-                metadata={
-                    "model_id": self.model_id,
-                    "repo_dir": str(self.repo_dir),
-                    "model_dir": str(self.model_dir),
-                },
-            )
-        ]
+        # VoxCPM2 的声音设计走 /v1/design 自己建档案，不再用 "voxcpm2-default" 占位音色。
+        voices: list[Voice] = []
         for profile in self.clone_store.list():
             if language and profile.get("language") and profile["language"] != language:
                 continue

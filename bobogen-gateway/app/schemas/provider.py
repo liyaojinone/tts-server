@@ -25,6 +25,9 @@ class CapabilityConfig(BaseModel):
     voices: bool = True
     synthesize: bool = True
     clone: bool = False
+    # 声音设计（自然语言描述生成音色档案）。只有 VoxCPM 声明，其他服务
+    # 没有 /v1/design 实现，声明了会让客户端长出必然 404 的入口。
+    design: bool = False
     stream: bool = False
 
 

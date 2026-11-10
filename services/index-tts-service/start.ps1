@@ -52,6 +52,10 @@ $env:HF_HUB_OFFLINE = if ($env:HF_HUB_OFFLINE) { $env:HF_HUB_OFFLINE } else { "1
 $env:HF_HUB_DISABLE_XET = if ($env:HF_HUB_DISABLE_XET) { $env:HF_HUB_DISABLE_XET } else { "1" }
 Remove-Item Env:TRANSFORMERS_CACHE -ErrorAction SilentlyContinue
 $env:INDEXTTS_USE_FP16 = "true"
+# Windows 上 expandable_segments 不受支持（torch 会警告并回退到 native 分配器），
+# 改用 GC 阈值 + 限制切分块大小，抑制长句激活值造成的碎片堆积：
+# 加载后 reserved 6.20 → 5.12 GiB，长句 RTF 16.1 → 9.8（首次）/ 7.0（热态）
+$env:PYTORCH_CUDA_ALLOC_CONF = if ($env:PYTORCH_CUDA_ALLOC_CONF) { $env:PYTORCH_CUDA_ALLOC_CONF } else { "garbage_collection_threshold:0.85,max_split_size_mb:128" }
 # CUDA kernel 需要在首次启动时用 CUDA toolkit 现场编译，容易失败且拖慢启动；
 # 官方在失败时也会回退到纯 torch，这里直接关闭
 $env:INDEXTTS_USE_CUDA_KERNEL = "false"

@@ -1,0 +1,216 @@
+"""IndexTTS2 运行时调优：按显存大小自动分档。
+
+只用实例级 monkey-patch，不改官方仓库 models/index-tts/repo 的任何文件。
+
+官方 IndexTTS2 有两块“本不必常驻”的模型会被无条件放进显存：
+
+- Qwen 情感分类模型（约 1.1GB）：构造时 device_map="auto" 直接上卡，只在 use_emo_text（文本描述情感）时用。
+- 语义编码器 semantic_model（w2v-BERT-2.0，fp32 约 1.15GB）：只在“换参考音频”时编码一次。
+
+合计 5.15GB 常驻。6GB 显卡上这会越过边界，激活值退回 WDDM 共享内存，实测同一句 42s（RTF 7.6）；
+把语义编码器搬到 CPU 后 13.1s（RTF 2.5）。但 8GB 及以上的显卡完全放得下，没必要牺牲。
+
+因此按总显存分两档（INDEXTTS_VRAM_PROFILE 可强制覆盖为 full / low）：
+
+    >= 8 GiB（full）：完全走官方路径，两块模型都留在显存，零改动、零音质风险。
+    <  8 GiB（low） ：语义编码器与 Qwen 情感模型都搬 CPU，换取不溢出。
+
+另有兜底：full 档若加载完剩余显存低于 MIN_FREE_AFTER_LOAD_MIB（被桌面/其他进程吃掉），
+仍会自动把语义编码器搬走，避免“8GB 卡但只剩 300MB”的情况悄悄退化。
+
+可选项：INDEXTTS_CFM_STEPS / INDEXTTS_CFM_CFG 覆盖官方写死的 25 步与 CFG 0.7
+（infer_v2.py:637-638）。显存修好后降步数只剩约 12% 收益且损失音质，默认不启用。
+"""
+from __future__ import annotations
+
+import os
+from typing import Optional
+
+# 缓存分配器配置必须在首次 CUDA 分配前注入。start.ps1 / start.sh / provider YAML 也会设置，
+# 这里再兜底一次，保证直接用 uvicorn 启动时同样生效——没有它，把模型搬回 CPU 后
+# reserved 仍停在 5.3 GiB，6GB 卡上的溢出不会消失（实测 RTF 2.6 → 6.6）。
+# Windows 不支持 expandable_segments（torch 会警告并静默回退），故不用该开关。
+os.environ.setdefault(
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "garbage_collection_threshold:0.85,max_split_size_mb:128",
+)
+
+SEMANTIC_DEVICES = ("auto", "cpu", "cuda")
+
+# 总显存达到该值即走官方原始路径（GiB）
+FULL_PROFILE_MIN_GIB = 8.0
+
+# full 档的兜底阈值：加载完剩余显存低于此值就搬走语义编码器（MiB）
+MIN_FREE_AFTER_LOAD_MIB = 900
+
+
+def _env_int(name: str) -> Optional[int]:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(float(raw))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _env_float(name: str) -> Optional[float]:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _total_vram_gib() -> float:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory / 2**30
+    except Exception:
+        pass
+    return 0.0
+
+
+def _free_vram_mib() -> float:
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return torch.cuda.mem_get_info()[0] / 2**20
+    except Exception:
+        pass
+    return float("inf")
+
+
+def resolve_profile() -> dict:
+    """按总显存决定档位；返回 profile / vram_gib / semantic_device / keep_emotion_on_gpu。"""
+    raw = (os.environ.get("INDEXTTS_VRAM_PROFILE") or "auto").strip().lower()
+    total = _total_vram_gib()
+    if raw in ("full", "low"):
+        name = raw
+    elif not total:
+        # 探测不到显存（纯 CPU 推理或无卡）：什么都不动
+        name = "full"
+    elif total >= FULL_PROFILE_MIN_GIB:
+        name = "full"
+    else:
+        name = "low"
+    full = name == "full"
+    return {
+        "profile": name,
+        "vram_gib": round(total, 1),
+        "semantic_device": None if full else "cpu",
+        "keep_emotion_on_gpu": full,
+    }
+
+
+def resolve_semantic_device() -> Optional[str]:
+    """语义编码器目标设备；None 表示保持官方默认（留在 GPU）。"""
+    raw = (os.environ.get("INDEXTTS_SEMANTIC_DEVICE") or "auto").strip().lower()
+    if raw == "cuda":
+        return None
+    if raw == "cpu":
+        return "cpu"
+    return resolve_profile()["semantic_device"]
+
+
+def should_keep_emotion_model_on_gpu() -> bool:
+    """Qwen 情感模型是否保留在显存。"""
+    raw = (os.environ.get("INDEXTTS_KEEP_EMOTION_MODEL_ON_GPU") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return resolve_profile()["keep_emotion_on_gpu"]
+
+
+def offload_semantic_model(tts, target: str = "cpu") -> bool:
+    """把语义编码器移到 target 设备，并让 get_emb 仍在原设备上返回结果。"""
+    model = getattr(tts, "semantic_model", None)
+    if model is None or not hasattr(model, "to"):
+        return False
+    try:
+        import torch
+    except Exception:
+        return False
+
+    mean = getattr(tts, "semantic_mean", None)
+    device = mean.device if mean is not None else torch.device("cuda")
+    if device.type != "cuda":
+        # 模型本来就整体跑在 CPU 上，无需处理
+        return False
+
+    try:
+        model.to(target)
+    except Exception:
+        return False
+
+    def get_emb(input_features, attention_mask):
+        with torch.no_grad():
+            vq_emb = model(
+                input_features=input_features.to(target),
+                attention_mask=attention_mask.to(target),
+                output_hidden_states=True,
+            )
+            feat = vq_emb.hidden_states[17].to(device)
+            return (feat - tts.semantic_mean) / tts.semantic_std
+
+    tts.get_emb = get_emb
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    return True
+
+
+def apply_cfm_tuning(tts) -> Optional[dict]:
+    """按环境变量覆盖 CFM 的采样步数 / CFG 强度；未配置时不做任何事。"""
+    steps = _env_int("INDEXTTS_CFM_STEPS")
+    cfg = _env_float("INDEXTTS_CFM_CFG")
+    if steps is None and cfg is None:
+        return None
+
+    models = getattr(getattr(tts, "s2mel", None), "models", None)
+    if not isinstance(models, dict) or "cfm" not in models:
+        return None
+    cfm = models["cfm"]
+    original = cfm.inference
+
+    def inference(mu, x_lens, prompt, style, f0, n_timesteps, temperature=1.0,
+                  inference_cfg_rate=0.5):
+        return original(
+            mu, x_lens, prompt, style, f0,
+            steps if steps is not None else n_timesteps,
+            temperature=temperature,
+            inference_cfg_rate=cfg if cfg is not None else inference_cfg_rate,
+        )
+
+    cfm.inference = inference
+    return {"steps": steps, "cfg": cfg}
+
+
+def apply(tts) -> dict:
+    """在模型（含 Qwen 释放）处理完后调用一次，返回实际生效的配置。"""
+    profile = resolve_profile()
+    applied: dict = {"profile": profile["profile"], "vram_gib": profile["vram_gib"]}
+
+    target = resolve_semantic_device()
+    if target and offload_semantic_model(tts, target):
+        applied["semantic_device"] = target
+    elif target is None and _free_vram_mib() < MIN_FREE_AFTER_LOAD_MIB:
+        # 大显存也可能被其他进程吃掉，剩余不足时自动降级
+        if offload_semantic_model(tts, "cpu"):
+            applied["semantic_device"] = "cpu"
+            applied["fallback"] = "low_free_vram"
+
+    cfm = apply_cfm_tuning(tts)
+    if cfm:
+        applied["cfm"] = cfm
+    return applied

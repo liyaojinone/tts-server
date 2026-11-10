@@ -321,21 +321,8 @@ class GPTSoVITSHandler:
         ).model_dump()
 
     async def list_voices(self, language=None, page=1, page_size=100):
-        voices = [
-            Voice(
-                voice_id="default",
-                name="GPT-SoVITS Default",
-                language=["zh", "en", "ja", "ko", "yue"],
-                description="Reference-driven GPT-SoVITS mode",
-                tags=["reference", "default"],
-                metadata={
-                    "model_id": self.model_id,
-                    "upstream_version": self.upstream_version,
-                    "gpt_weights": str(self.gpt_weights_path),
-                    "sovits_weights": str(self.sovits_weights_path),
-                },
-            )
-        ]
+        # GPT-SoVITS 走参考音频克隆；权重说话人模式不开放，占位音色 "default" 已下线。
+        voices: list[Voice] = []
         for profile in self._list_profiles():
             if language and profile.get("language") and profile["language"] != language:
                 continue

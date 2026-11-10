@@ -1,11 +1,18 @@
 from contextlib import contextmanager
 from pathlib import Path
+import json
 import os
 import sys
 import tempfile
+import threading
 
 from bobogen_protocol.models import CloneResponse, CloneStatusResponse, HealthResponse, Voice, VoicesResponse
 from bobogen_service_kit.profiles import ProfileStore
+
+from app import postprocess
+from app.emotion import resolve_emotion_controls
+from app.runtime_tuning import apply as apply_runtime_tuning
+from app.runtime_tuning import should_keep_emotion_model_on_gpu
 
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
@@ -23,6 +30,73 @@ def env_flag(name: str, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+DEFAULT_MAX_REFERENCE_SECONDS = 8.0
+
+
+def resolve_max_reference_seconds() -> float:
+    """参考音频裁剪上限（秒）。设为 0 或负数表示关闭裁剪。"""
+    raw = os.environ.get("INDEXTTS_MAX_REFERENCE_SECONDS")
+    if raw is None:
+        return DEFAULT_MAX_REFERENCE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_MAX_REFERENCE_SECONDS
+    return value if value > 0 else 0.0
+
+
+def _soundfile_duration(path):
+    try:
+        import soundfile as sf
+
+        info = sf.info(str(path))
+        if info.samplerate <= 0:
+            return None
+        return info.frames / float(info.samplerate)
+    except Exception:
+        return None
+
+
+def limit_reference_audio(path, max_seconds):
+    """把参考音频裁剪到 max_seconds 以内，返回 (使用的路径, 待清理的临时路径)。
+
+    引擎自身在 indextts/infer_v2.py:435 已把参考音频截到 15 秒，但实测 15 秒的参考
+    会把峰值显存顶到 6.17GiB（6GB 显卡溢出到共享内存，RTF 由约 3 退化到 5 以上），
+    8 秒以内稳定在 5.7GiB。官方仓库保持与上游一致，因此在服务层做裁剪。
+    无法解码的文件按原样放行，不阻断合成。
+    """
+    if not path or max_seconds <= 0:
+        return path, None
+
+    duration = _soundfile_duration(path)
+    if duration is not None and duration <= max_seconds:
+        return path, None
+
+    try:
+        import librosa
+        import soundfile as sf
+
+        samples, sample_rate = librosa.load(str(path), sr=None, mono=True)
+    except Exception:
+        return path, None
+
+    if sample_rate <= 0 or getattr(samples, "size", 0) == 0:
+        return path, None
+    limit = int(max_seconds * sample_rate)
+    if samples.size <= limit:
+        return path, None
+
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as handle:
+        trimmed_path = handle.name
+    try:
+        sf.write(trimmed_path, samples[:limit], sample_rate, subtype="PCM_16")
+    except Exception:
+        if Path(trimmed_path).exists():
+            os.unlink(trimmed_path)
+        return path, None
+    return trimmed_path, trimmed_path
+
+
 @contextmanager
 def pushd(path: Path):
     original_cwd = Path.cwd()
@@ -33,12 +107,79 @@ def pushd(path: Path):
         os.chdir(original_cwd)
 
 
+# 单次请求允许携带的术语条数上限。客户端的读音表通常只下发当前文本命中的几条，
+# 这里保留一个硬上限，避免调用方把整本词典塞进请求。
+MAX_REQUEST_GLOSSARY_TERMS = 200
+
+# 术语表是引擎 TextNormalizer 上的实例属性，注入期间必须独占，否则并发请求会互相污染。
+_GLOSSARY_LOCK = threading.Lock()
+
+
+def normalize_request_glossary(raw):
+    """把请求级术语表规整成引擎可用的 {"术语": "读法"} 结构。
+
+    接受两种值：直接给读法字符串，或 {"zh": ..., "en": ...} 的官方 glossary.yaml 结构。
+    服务端不持久化任何词表：这里只做一次性的清洗与裁剪，合并在本次请求内完成。
+    读法必须是能直接念出的文字或带声调数字的拼音（如 "CHONG2QING4"），引擎不做二次解析。
+    """
+    if not isinstance(raw, dict):
+        return {}
+    normalized = {}
+    for term, value in raw.items():
+        if not isinstance(term, str):
+            continue
+        term_text = term.strip()
+        if not term_text:
+            continue
+        if isinstance(value, str):
+            replacement = value.strip()
+            if replacement:
+                normalized[term_text] = replacement
+        elif isinstance(value, dict):
+            entry = {
+                str(lang).strip(): text.strip()
+                for lang, text in value.items()
+                if isinstance(lang, str) and isinstance(text, str) and text.strip()
+            }
+            if entry:
+                normalized[term_text] = entry
+        if len(normalized) >= MAX_REQUEST_GLOSSARY_TERMS:
+            break
+    return normalized
+
+
+@contextmanager
+def request_glossary(tts, glossary):
+    """在本次 infer 期间挂上请求级术语表，结束后完整还原。
+
+    引擎在文本归一化阶段用 normalizer.term_glossary 做替换，替换结果可以是汉字，
+    也可以是带声调数字的拼音。注入不改官方仓库代码，只临时替换这个字典。
+    """
+    if not glossary:
+        yield
+        return
+    with _GLOSSARY_LOCK:
+        normalizer = getattr(tts, "normalizer", None)
+        previous = getattr(normalizer, "term_glossary", None)
+        if normalizer is None or previous is None:
+            yield
+            return
+        merged = dict(previous)
+        merged.update(glossary)
+        normalizer.term_glossary = merged
+        try:
+            yield
+        finally:
+            normalizer.term_glossary = previous
+
+
 class IndexTTSHandler:
     def __init__(self, test_mode: bool = False):
         self.test_mode = test_mode
         self.tts = None
         self.ready = False
         self.last_error = None
+        self.runtime_tuning: dict = {}
         profile_dir = os.environ.get("INDEXTTS_PROFILE_DIR")
         self.profile_store = ProfileStore(
             Path(profile_dir) if profile_dir else ROOT_DIR / "services" / "index-tts-service" / "data" / "profiles"
@@ -100,19 +241,9 @@ class IndexTTSHandler:
         ).model_dump()
 
     async def list_voices(self, language=None, page=1, page_size=100):
-        voices = [
-            Voice(
-                voice_id="index-default",
-                name="IndexTTS Default",
-                language=["zh", "en"],
-                description="Reference-driven IndexTTS2 synthesis mode",
-                tags=["reference", "default"],
-                metadata={
-                    "repo_dir": str(INDEXTTS_REPO_DIR),
-                    "model_dir": str(INDEXTTS_MODEL_DIR),
-                },
-            )
-        ]
+        # 不再发布 "index-default" 这类占位音色：IndexTTS 是零样本克隆模型，
+        # 音色只能来自 /v1/clone 写入的档案，占位条目会误导客户端以为可以免参考音频合成。
+        voices: list[Voice] = []
         for profile in self.profile_store.list():
             if language and profile.get("language") and profile["language"] != language:
                 continue
@@ -149,9 +280,40 @@ class IndexTTSHandler:
                     use_torch_compile=env_flag("INDEXTTS_USE_TORCH_COMPILE", False),
                     device=os.environ.get("INDEXTTS_DEVICE") or None,
                 )
+            self._release_emotion_classifier()
+            self.runtime_tuning = apply_runtime_tuning(self.tts)
+            # 打印实际生效的档位，便于现场排查“配置了但没生效”的情况
+            print(f">> runtime tuning: {self.runtime_tuning}", flush=True)
             self.ready = True
             self.last_error = None
         return self.tts
+
+    def _release_emotion_classifier(self):
+        """按显存档位决定是否把 Qwen 情感分类模型移出显存。
+
+        官方 IndexTTS2 构造时通过 device_map="auto" 无条件把该模型（约 1.1GB）载入显存，
+        但它只在 use_emo_text（文本描述情感）时才参与推理，本服务不传 emo_text。
+        8GB 及以上显卡放得下，保持官方原样；6GB 显卡上它和语义编码器合计 5.15GB 常驻会溢出，
+        必须搬走（档位定义见 app/runtime_tuning.py）。
+        INDEXTTS_KEEP_EMOTION_MODEL_ON_GPU 显式设置时优先。
+        """
+        if should_keep_emotion_model_on_gpu():
+            return
+        model = getattr(getattr(self.tts, "qwen_emo", None), "model", None)
+        if model is None or not hasattr(model, "to"):
+            return
+        try:
+            model.to("cpu")
+        except Exception:
+            # 移不走不影响合成正确性，只是损失显存收益
+            return
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     async def synthesize(self, request, reference_audio=None, reference_text=None):
         profile = None
@@ -201,6 +363,15 @@ class IndexTTSHandler:
                 )
             return {"content": b"RIFF", "content_type": "audio/wav", "headers": headers}
 
+        max_reference_seconds = resolve_max_reference_seconds()
+        ref_audio_path, ref_trim_cleanup = limit_reference_audio(ref_audio_path, max_reference_seconds)
+        if emotion_audio_path:
+            emotion_audio_path, emotion_trim_cleanup = limit_reference_audio(
+                emotion_audio_path, max_reference_seconds
+            )
+        else:
+            emotion_trim_cleanup = None
+
         tts = self._ensure_tts()
         with tempfile.NamedTemporaryFile(suffix=".wav", dir=self.output_dir, delete=False) as temp_output:
             output_path = temp_output.name
@@ -213,27 +384,63 @@ class IndexTTSHandler:
                       "text_split_method"):  # 引擎级配置，暂未在 infer 中使用
                 extra.pop(k, None)
 
+            # 情感参数翻译：预设标签 / 文本描述 → 引擎的 emo_vector / use_emo_text
+            emotion = resolve_emotion_controls(
+                request.parameters,
+                extra,
+                has_emotion_reference=emotion_audio_path is not None,
+            )
+            for k in ("emo_vector", "use_emo_text", "emo_text", "emo_alpha"):
+                extra.pop(k, None)
+
+            # 请求级术语表：随请求下发，服务端不落盘；必须先从 extra 取出，
+            # 否则会被 **extra 当成生成参数传给 GPT。
+            glossary = normalize_request_glossary(extra.pop("glossary", None))
+
+            # 引擎把 repetition_penalty 交给 transformers 的
+            # RepetitionPenaltyLogitsProcessor，而它用 isinstance(penalty, float) 校验；
+            # 客户端 JSON 里的 10 反序列化后是 int，直接透传会抛
+            # "`penalty` has to be a strictly positive float, but is 10"。
+            # JSON 无法区分 10 与 10.0，只能在服务端统一转成 float。
+            if extra.get("repetition_penalty") is not None:
+                extra["repetition_penalty"] = float(extra["repetition_penalty"])
+
             with pushd(INDEXTTS_REPO_DIR):
-                tts.infer(
-                    spk_audio_prompt=str(ref_audio_path),
-                    text=request.text,
-                    output_path=output_path,
-                    emo_audio_prompt=str(emotion_audio_path) if emotion_audio_path else None,
-                    emo_alpha=float(extra.pop("emo_alpha", 1.0)),
-                    emo_vector=extra.pop("emo_vector", None),
-                    use_emo_text=bool(extra.pop("use_emo_text", False)),
-                    emo_text=extra.pop("emo_text", None),
-                    use_random=bool(extra.pop("use_random", False)),
-                    interval_silence=int(extra.pop("interval_silence", 200)),
-                    max_text_tokens_per_segment=int(extra.pop("max_text_tokens_per_segment", 120)),
-                    verbose=bool(extra.pop("verbose", False)),
-                    **extra,
-                )
+                with request_glossary(tts, glossary):
+                    tts.infer(
+                        spk_audio_prompt=str(ref_audio_path),
+                        text=request.text,
+                        output_path=output_path,
+                        emo_audio_prompt=str(emotion_audio_path) if emotion_audio_path else None,
+                        emo_alpha=emotion["emo_alpha"],
+                        emo_vector=emotion["emo_vector"],
+                        use_emo_text=emotion["use_emo_text"],
+                        emo_text=emotion["emo_text"],
+                        use_random=bool(extra.pop("use_random", False)),
+                        interval_silence=int(extra.pop("interval_silence", 200)),
+                        max_text_tokens_per_segment=int(extra.pop("max_text_tokens_per_segment", 120)),
+                        verbose=bool(extra.pop("verbose", False)),
+                        **extra,
+                    )
+            # 语速/音高/音量：模型 infer() 不消费这三项，按请求做显式音频后处理
+            postprocess_settings = postprocess.resolve_postprocess(request.parameters)
+            if postprocess_settings is not None:
+                postprocess.apply_to_file(output_path, postprocess_settings)
             content = Path(output_path).read_bytes()
         finally:
-            if cleanup_path and Path(cleanup_path).exists():
-                os.unlink(cleanup_path)
-            if emotion_cleanup_path and Path(emotion_cleanup_path).exists():
-                os.unlink(emotion_cleanup_path)
+            for temp_path in (cleanup_path, emotion_cleanup_path, ref_trim_cleanup, emotion_trim_cleanup):
+                if temp_path and Path(temp_path).exists():
+                    os.unlink(temp_path)
 
-        return {"content": content, "content_type": "audio/wav"}
+        return {
+            "content": content,
+            "content_type": "audio/wav",
+            "headers": {
+                "X-Emotion-Source": emotion["source"],
+                **(
+                    {"X-Audio-Postprocess": json.dumps(postprocess_settings.as_dict())}
+                    if postprocess_settings is not None
+                    else {}
+                ),
+            },
+        }

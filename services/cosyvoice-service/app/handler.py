@@ -76,16 +76,8 @@ class CosyVoiceHandler:
         ).model_dump()
 
     async def list_voices(self, language=None, page=1, page_size=100):
-        voices = [
-            Voice(
-                voice_id="clone",
-                name="Zero-shot Clone",
-                language=["zh", "en", "ja", "yue", "ko"],
-                description="CosyVoice zero-shot cloning mode",
-                tags=["reference", "clone"],
-                metadata={"mode": "zero_shot"},
-            ),
-        ]
+        # CosyVoice 只开 zero_shot，没有内置说话人；占位音色 "clone" 已下线。
+        voices: list[Voice] = []
         for profile in self.profile_store.list():
             if language and profile.get("language") and profile["language"] != language:
                 continue

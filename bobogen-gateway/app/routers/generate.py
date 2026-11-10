@@ -157,14 +157,126 @@ def _outputs_for_tasks(tasks: list[str]) -> list[str]:
     return []
 
 
+_SPEED_CONTROL = {"supported": True, "min": 0.5, "max": 2.0, "step": 0.1, "default": 1.0}
+# index-tts-service 的 handler 会对成品做语速/音高/音量后处理（不是引擎原生），
+# 因此它三项都能调，量程以客户端既有滑杆为准。
+_FULL_CONTROLS = {
+    "speed": _SPEED_CONTROL,
+    "pitch": {"supported": True, "min": -12, "max": 12, "step": 1, "default": 0},
+    "volume": {"supported": True, "min": 0.1, "max": 2.0, "step": 0.1, "default": 1.0},
+}
+# CosyVoice2 / F5-TTS / GPT-SoVITS 的 handler 只把 speed 传给推理，
+# 完全不读 pitch / volume；声明支持只会让界面长出一个改了没反应的滑杆。
+_SPEED_ONLY_CONTROLS = {
+    "speed": _SPEED_CONTROL,
+    "pitch": {"supported": False},
+    "volume": {"supported": False},
+}
+# VoxCPM2 的 generate() 不接受任何速度类参数，三项都没有通道。
+_NO_CONTROLS = {
+    "speed": {"supported": False},
+    "pitch": {"supported": False},
+    "volume": {"supported": False},
+}
+_PROVIDER_CONTROLS = {
+    "indextts": _FULL_CONTROLS,
+    "cosyvoice": _SPEED_ONLY_CONTROLS,
+    "f5-tts": _SPEED_ONLY_CONTROLS,
+    "gptsovits": _SPEED_ONLY_CONTROLS,
+    "voxcpm": _NO_CONTROLS,
+}
+
+
 def _capabilities_for_provider(provider) -> dict:
     capabilities = {
         "reference_audio": provider.capabilities.synthesize,
         "emotion_reference_audio": provider.provider_type in {"indextts"},
-        "instruction": provider.provider_type in {"voxcpm", "cosyvoice"},
+        # 只有真正读取 instruction 的服务才声明：voxcpm 用它做声音设计，
+        # indextts 用它做文本情感；CosyVoice / F5 / GPT-SoVITS 的 handler
+        # 根本不读这个字段，声明了只会让界面长出无效输入框。
+        "instruction": provider.provider_type in {"voxcpm", "indextts"},
         "clone": provider.capabilities.clone,
+        # 设计能力跟着 provider 配置走：目前只有 VoxCPM2 声明。
+        "design": provider.capabilities.design,
         "stream": provider.capabilities.stream,
     }
+    controls = _PROVIDER_CONTROLS.get(provider.provider_type)
+    if controls is not None:
+        capabilities["controls"] = controls
+    if provider.provider_type == "indextts":
+        # 服务层已把语义化情感参数翻译成引擎的 emo_vector / use_emo_text
+        # （services/index-tts-service/app/emotion.py），这里把能力暴露给客户端。
+        capabilities["emotion"] = {
+            "enabled": True,
+            "mode": "selection",
+            "intensityControl": True,
+            # parameter：服务层把标签翻成 8 维向量（零额外算力）
+            # emotion_vector：客户端直接给 8 维数值，可混合多种情绪
+            # reference_audio / voice_emotion_split：给一段情绪参考音频
+            # 刻意不含 instruction：文本情感要走 Qwen 分类，每句多约 8 秒，
+            # 自然语言指令由独立的 instruction 能力承担。
+            "implementations": [
+                "parameter",
+                "emotion_vector",
+                "reference_audio",
+                "voice_emotion_split",
+            ],
+            # 顺序与官方 QwenEmotion.desired_vector_order 一致；neutral / fearful
+            # 会在服务层归一化成 calm / afraid（见 app/emotion.py 的 _LABEL_INDEX）。
+            # 不下发的话，客户端只能靠静态兜底列表，和模型真实能力容易漂移。
+            "availableEmotions": [
+                "happy",
+                "angry",
+                "sad",
+                "fearful",
+                "disgusted",
+                "melancholic",
+                "surprised",
+                "neutral",
+            ],
+            # 8 维向量的维度契约，客户端据此渲染滑杆顺序，不在前端硬编码
+            "vector": {
+                "dimension": 8,
+                "order": [
+                    "happy",
+                    "angry",
+                    "sad",
+                    "afraid",
+                    "disgusted",
+                    "melancholic",
+                    "surprised",
+                    "calm",
+                ],
+                "maxSum": 0.8,
+            },
+            # 情绪强度：服务层把它落到引擎的 emo_alpha。四档实现都吃这个值，
+            # 但默认值不同——标签/向量档一直是 1.0（保持既有成品不变），
+            # 情绪参考音频档对齐官方 WebUI 的 0.65（官方认为 1.0 偏满）。
+            "intensity": {
+                "min": 0.0,
+                "max": 1.0,
+                "step": 0.01,
+                "defaults": {
+                    "parameter": 1.0,
+                    "emotion_vector": 1.0,
+                    "reference_audio": 0.65,
+                    "voice_emotion_split": 0.65,
+                    "instruction": 1.0,
+                },
+            },
+        }
+        # 读音表：客户端把命中的词条转成大写拼音，随请求放到 parameters.extra.glossary，
+        # 服务层在文本归一化阶段临时挂到引擎的 term_glossary，不落盘、不跨请求。
+        capabilities["pronunciationDict"] = True
+        capabilities["pronunciation"] = {
+            "enabled": True,
+            "delivery": "request-glossary",
+            "alphabets": ["pinyin"],
+            "format": "pinyin-tone-digit",
+            "case": "upper",
+            "scopes": ["inline", "project", "block"],
+            "note": "读法写成逐字拼音加声调数字，如 重庆 -> CHONG2QING4；IPA 与 SSML 不被引擎支持。",
+        }
     if provider.provider_type == "tiger-dnr":
         capabilities.update(
             {
