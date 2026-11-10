@@ -45,6 +45,8 @@ runtime/python/*
 runtime/python/cp311/*
 !runtime/python/cp311/manifest.json
 **/data/profiles/
+# 各服务启动时自写的运行时配置（含本机绝对路径，换机器即失效）
+**/data/runtime/
 *.wav
 *.mp3
 
