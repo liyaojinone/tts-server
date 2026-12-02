@@ -2,6 +2,16 @@ from fastapi.testclient import TestClient
 import pytest
 
 
+def test_quiet_output_is_boosted_without_exceeding_gain_cap():
+    import numpy as np
+    from app.handler import _apply_peak_normalize
+
+    audio = np.array([-0.01, 0.01], dtype=np.float32)
+    boosted, gain = _apply_peak_normalize(audio, target_dbfs=-1, max_gain_db=20)
+    assert gain == pytest.approx(20)
+    assert np.max(np.abs(boosted)) == pytest.approx(0.1)
+
+
 @pytest.mark.parametrize("duration", [0.9, 2.2, 3.0])
 def test_generation_uses_integer_condition_and_preserves_exact_duration(monkeypatch, duration):
     import math

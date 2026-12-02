@@ -103,5 +103,8 @@ def load_provider_configs(config_dir: Path | None = None) -> list[ProviderConfig
     for path in sorted(directory.glob("*.yaml")):
         if _platform_skip(path.name):
             continue
-        providers.append(ProviderConfig.model_validate(_expand_value(load_yaml(path))))
+        raw_provider = load_yaml(path)
+        if raw_provider.get("provider_type") == "f5-tts":
+            continue
+        providers.append(ProviderConfig.model_validate(_expand_value(raw_provider)))
     return validate_provider_configs(providers)

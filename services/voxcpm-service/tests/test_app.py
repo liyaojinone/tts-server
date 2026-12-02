@@ -5,6 +5,23 @@ import pytest
 from fastapi.testclient import TestClient
 
 
+def test_vae_offload_restores_cpu_after_encode_and_failed_decode():
+    from types import SimpleNamespace
+    from app.handler import install_vae_offload
+
+    moved = []
+
+    def decode():
+        raise ValueError("decode failed")
+
+    vae = SimpleNamespace(to=moved.append, encode=lambda: "encoded", decode=decode)
+    assert install_vae_offload(SimpleNamespace(audio_vae=vae, device="cuda:0"))
+    assert vae.encode() == "encoded"
+    with pytest.raises(ValueError, match="decode failed"):
+        vae.decode()
+    assert moved == ["cpu", "cuda:0", "cpu", "cuda:0", "cpu"]
+
+
 def test_voxcpm_app_exposes_protocol_routes():
     from app.main import create_app
 
@@ -54,7 +71,8 @@ def test_voxcpm_defers_checkpoint_validation_until_synthesis(tmp_path, monkeypat
 
     handler = VoxCPMHandler()
     asyncio.run(handler.startup())
-    assert handler.ready is True
+    # 懒加载（preload=false）时启动成功只代表进程可用，不代表权重已加载，health 不能报 ready。
+    assert handler.ready is False
 
 
 def test_voxcpm_rejects_checkpoint_bundle_for_another_architecture(tmp_path, monkeypatch):
@@ -437,3 +455,58 @@ def test_voxcpm_startup_preloads_model_when_not_in_test_mode(tmp_path, monkeypat
     assert preload_calls["count"] == 1
     assert health.status_code == 200
     assert health.json()["ready"] is True
+
+
+def test_voxcpm_health_reports_not_ready_until_model_is_loaded(tmp_path, monkeypatch):
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "src").mkdir(parents=True)
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    monkeypatch.setenv("VOXCPM_REPO_DIR", str(repo_dir))
+    monkeypatch.setenv("VOXCPM_MODEL_DIR", str(model_dir))
+    monkeypatch.setenv("VOXCPM_PRELOAD_ON_STARTUP", "false")
+
+    from app.main import create_app
+
+    with TestClient(create_app(test_mode=False)) as client:
+        health = client.get("/v1/health")
+
+    # 启动成功但权重未加载：health 不能报告 ready，否则客户端会直接合成并触发冷加载超时。
+    assert health.status_code == 200
+    assert health.json()["ready"] is False
+    assert "last_error" not in health.json()
+
+
+def test_voxcpm_warmup_marks_ready_after_model_is_loaded(tmp_path, monkeypatch):
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "src").mkdir(parents=True)
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    monkeypatch.setenv("VOXCPM_REPO_DIR", str(repo_dir))
+    monkeypatch.setenv("VOXCPM_MODEL_DIR", str(model_dir))
+    monkeypatch.setenv("VOXCPM_PRELOAD_ON_STARTUP", "false")
+
+    from app import handler as handler_module
+
+    load_calls = {"count": 0}
+
+    def fake_ensure_model(self):
+        load_calls["count"] += 1
+        self.model = object()
+        self.ready = True
+        self.last_error = None
+        return self.model
+
+    monkeypatch.setattr(handler_module.VoxCPMHandler, "_ensure_model", fake_ensure_model)
+
+    from app.main import create_app
+
+    with TestClient(create_app(test_mode=False)) as client:
+        before = client.get("/v1/health")
+        warmup = client.post("/v1/warmup")
+        after = client.get("/v1/health")
+
+    assert before.json()["ready"] is False
+    assert warmup.status_code == 200
+    assert load_calls["count"] == 1
+    assert after.json()["ready"] is True

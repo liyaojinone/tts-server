@@ -8,17 +8,20 @@ from fastapi.responses import FileResponse
 from app.config import REPO_ROOT
 from app.core.exceptions import GatewayError
 from app.services.model_installer import (
-    ModelInstallBusyError,
     ModelInstallError,
     ModelInstallManager,
     is_resource_path_ready,
 )
 from app.services.model_source import (
+    ModelSourceConfig,
     ModelSourceConfigError,
+    pip_index_presets,
     source_profile,
 )
+from app.services.pip_probe import probe_indexes, rank_indexes
 from app.services.huggingface_token import HuggingFaceTokenError
 from app.services.huggingface_token import requires_huggingface_token
+from app.services.provider_http import local_provider_client
 
 
 router = APIRouter()
@@ -54,32 +57,6 @@ MODEL_CATALOG = [
         "required_paths": [
             "models/cosyvoice/repo/pretrained_models/CosyVoice2-0.5B",
             "services/cosyvoice-service/.venv/ffmpeg",
-        ],
-    },
-    {
-        "id": "f5_tts",
-        "name": "F5-TTS",
-        "task": "语音合成",
-        "version": "v1 Base",
-        "parameter_size": "335M",
-        "purpose": "参考音频驱动的语音合成和声音克隆",
-        "weight_size": "约 1.4 GB",
-        "disk_estimate": "官方仓库就绪；启动后由官方原生机制自动下载并缓存权重",
-        "service_port": 5102,
-        "resource_root": "models/f5-tts/repo",
-        "official_repo": "https://github.com/SWivid/F5-TTS",
-        "official_revision": "9c614e9657089213efc6a7421b30630be138a3f5",
-        "runtime_weight_policy": "upstream_managed",
-        "installation_environment": "services/f5tts-service/.venv/Scripts/python.exe",
-        "installation_marker": "runtime/model-install-state/f5_tts.json",
-        "other_links": [
-            {
-                "label": "Hugging Face 模型",
-                "url": "https://huggingface.co/SWivid/F5-TTS",
-            }
-        ],
-        "required_paths": [
-            "models/f5-tts/repo",
         ],
     },
     {
@@ -142,6 +119,39 @@ MODEL_CATALOG = [
             "models/index-tts/checkpoints/wav2vec2bert_stats.pt",
             "models/index-tts/checkpoints/qwen0.6bemo4-merge/model.safetensors",
             "models/index-tts/hf-home/hub/models--facebook--w2v-bert-2.0/snapshots/da985ba0987f70aaeb84a80f2851cfac8c697a7b/model.safetensors",
+        ],
+    },
+    {
+        "id": "index_tts_2_5",
+        "name": "IndexTTS 2.5",
+        "task": "语音合成",
+        "version": "IndexTTS-2.5",
+        "purpose": "25Hz 语义压缩 + Zipformer 加速的多语种参考音频驱动语音合成与情绪控制（中/英/日/西/阿）",
+        "weight_size": "约 6.0 GB",
+        "disk_estimate": "约 6.0 GB（含权重）",
+        "service_port": 5115,
+        "resource_root": "models/index-tts-2_5/checkpoints",
+        "official_repo": "https://github.com/index-tts/index-tts",
+        "installation_environment": "services/index-tts-2_5-service/.venv/Scripts/python.exe",
+        "installation_marker": "runtime/model-install-state/index_tts_2_5.json",
+        "other_links": [
+            {
+                "label": "Hugging Face 权重",
+                "url": "https://huggingface.co/IndexTeam/IndexTTS-2.5",
+            }
+        ],
+        "required_paths": [
+            "models/index-tts-2_5/repo",
+            "models/index-tts-2_5/checkpoints/config.yaml",
+            "models/index-tts-2_5/checkpoints/gpt.pth",
+            "models/index-tts-2_5/checkpoints/s2mel.pth",
+            "models/index-tts-2_5/checkpoints/codec.pth",
+            "models/index-tts-2_5/checkpoints/feat1.pt",
+            "models/index-tts-2_5/checkpoints/feat2.pt",
+            "models/index-tts-2_5/checkpoints/wav2vec2bert_stats.pt",
+            "models/index-tts-2_5/checkpoints/hf_cache/w2v-bert-2.0/model.safetensors",
+            "models/index-tts-2_5/checkpoints/hf_cache/campplus_cn_common.bin",
+            "models/index-tts-2_5/checkpoints/hf_cache/bigvgan/bigvgan_generator.pt",
         ],
     },
     {
@@ -415,6 +425,9 @@ def _public_model(model: dict) -> dict:
             "source_platforms": profile["platforms"],
             "source_support": profile["support"],
             "source_note": profile["note"],
+            # 客户端只读取这份能力数据来决定展示“支持加速 / 部分加速 / 不支持”，
+            # 不写死任何模型 id。
+            "mirror": profile["mirror"],
             "huggingface_token_required": requires_huggingface_token(model["id"]),
         }
     )
@@ -432,7 +445,41 @@ def _legacy_installation_completed(model_id: str) -> bool:
         return False
 
 
-def _detect_model(model: dict, process_manager=None) -> dict:
+def _configured_endpoint(model: dict, source_config: ModelSourceConfig | None = None) -> str:
+    """返回模型下载使用的 HF 端点：开启模型镜像时用其端点，其次环境变量，最后官方站。"""
+
+    # 只由 modelscope_enabled 决定：pip 镜像与模型权重来源互不影响。
+    if (
+        isinstance(source_config, ModelSourceConfig)
+        and source_config.modelscope_enabled
+        and source_config.hf_endpoint
+    ):
+        return source_config.hf_endpoint
+    return (
+        os.environ.get(f"{model['id'].upper()}_HF_ENDPOINT")
+        or os.environ.get("HF_ENDPOINT")
+        or "https://huggingface.co"
+    )
+
+
+def _request_source_config(request: Request) -> ModelSourceConfig | None:
+    """读取应用已加载的镜像配置；未配置或读取失败时返回 None，回退环境变量。"""
+
+    store = getattr(request.app.state, "model_source_config_store", None)
+    if store is None:
+        return None
+    try:
+        config = store.get()
+    except (ModelSourceConfigError, OSError):
+        return None
+    return config if isinstance(config, ModelSourceConfig) else None
+
+
+def _detect_model(
+    model: dict,
+    process_manager=None,
+    source_config: ModelSourceConfig | None = None,
+) -> dict:
     required_paths = list(model["required_paths"])
     expected_paths = list(required_paths)
     missing_paths = [
@@ -472,11 +519,7 @@ def _detect_model(model: dict, process_manager=None) -> dict:
     else:
         status = "partial"
 
-    endpoint = (
-        os.environ.get(f"{model['id'].upper()}_HF_ENDPOINT")
-        or os.environ.get("HF_ENDPOINT")
-        or "https://huggingface.co"
-    )
+    endpoint = _configured_endpoint(model, source_config)
     runtime_weight_policy = model.get("runtime_weight_policy", "platform_managed")
 
     runtime_state = "stopped"
@@ -562,14 +605,21 @@ async def management_page():
     tags=["06 模型服务管理"],
     summary="查看模型服务目录",
 )
-async def model_services_catalog():
+async def model_services_catalog(request: Request):
+    source_config = _request_source_config(request)
     return {
         "service": {
             "name": "模型服务",
             "root": str(REPO_ROOT),
             "status": "running",
         },
-        "models": [_public_model(model) for model in MODEL_CATALOG],
+        "models": [
+            {
+                **_public_model(model),
+                "configured_endpoint": _configured_endpoint(model, source_config),
+            }
+            for model in MODEL_CATALOG
+        ],
     }
 
 
@@ -580,13 +630,17 @@ async def model_services_catalog():
 )
 async def model_services_status(request: Request):
     process_manager = getattr(request.app.state, "process_manager", None)
+    source_config = _request_source_config(request)
     return {
         "service": {
             "name": "模型服务",
             "root": str(REPO_ROOT),
             "status": "running",
         },
-        "models": [_detect_model(model, process_manager=process_manager) for model in MODEL_CATALOG],
+        "models": [
+            _detect_model(model, process_manager=process_manager, source_config=source_config)
+            for model in MODEL_CATALOG
+        ],
     }
 
 
@@ -612,9 +666,16 @@ def _model_source_store(request: Request):
 
 def _model_source_payload(request: Request) -> dict:
     store = _model_source_store(request)
+    config = store.get()
+    payload = config.to_dict()
+    # 兼容旧版内置管理页（app/web/index.html）：它仍按单个 enabled 开关
+    # 渲染与提交。这里只补读取字段，落盘与任务记录仍使用两个新开关。
+    payload["enabled"] = config.modelscope_enabled
     return {
-        "config": store.get().to_dict(),
+        "config": payload,
         "models": {model["id"]: source_profile(model["id"]) for model in MODEL_CATALOG},
+        # 预设清单与配置一起返回，客户端无需再发一次请求就能渲染下拉框。
+        "pip_presets": pip_index_presets(),
         "restart_required": True,
     }
 
@@ -634,11 +695,47 @@ async def model_source_config(request: Request):
     summary="更新模型下载源配置",
 )
 async def update_model_source_config(request: Request, payload: dict = Body(...)):
+    index_url = payload.get("pip_index_url")
+    if index_url is not None and index_url not in [preset["url"] for preset in pip_index_presets()]:
+        raise HTTPException(status_code=400, detail="只支持配置预设 pip 索引")
+    # 支持部分更新：未提交的字段保持原值（store.update 内部做合并），
+    # 非法开关类型/地址由 ModelSourceConfig 校验并映射为 400。
     try:
         _model_source_store(request).update(payload)
     except ModelSourceConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _model_source_payload(request)
+
+
+@router.post(
+    "/api/model-source-config/pip-probe",
+    tags=["06 模型服务管理"],
+    summary="实测各 pip 索引的可用速度",
+)
+async def probe_pip_index_config(payload: dict | None = Body(default=None)):
+    """并发实测各索引的下载吞吐，供客户端展示与安装器选源。
+
+    探测走普通 HTTPS 下载，和 pip 使用同一套代理环境，因此结果反映的是
+    「这台机器此刻」的真实情况，不能当成全局结论缓存太久。
+    """
+
+    allowed_urls = [preset["url"] for preset in pip_index_presets()]
+    raw_urls = (payload or {}).get("urls")
+    if raw_urls is None:
+        urls = allowed_urls
+    elif isinstance(raw_urls, list) and all(isinstance(item, str) for item in raw_urls):
+        urls = [item.strip() for item in raw_urls if item.strip()]
+    else:
+        raise HTTPException(status_code=400, detail="urls 必须是字符串数组")
+    if not urls:
+        raise HTTPException(status_code=400, detail="urls 不能为空")
+    if len(urls) > 12:
+        raise HTTPException(status_code=400, detail="一次最多探测 12 个索引")
+    if any(url not in allowed_urls for url in urls):
+        raise HTTPException(status_code=400, detail="只支持探测预设 pip 索引")
+    urls = list(dict.fromkeys(urls))
+    results = await asyncio.to_thread(probe_indexes, urls)
+    return {"results": results, "ranked": rank_indexes(results, [])}
 
 
 def _huggingface_token_store(request: Request):
@@ -703,11 +800,6 @@ def _start_model_job(
         job = manager.start(model_id, operation, mirror=mirror, main_loop=main_loop)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=f"未知模型: {model_id}") from exc
-    except ModelInstallBusyError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={"message": str(exc), "job": exc.job},
-        ) from exc
     except ModelInstallError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return job
@@ -847,7 +939,8 @@ async def warmup_model_service(model_id: str, request: Request):
 
     base_url = provider.network.base_url.rstrip("/")
     import httpx
-    async with httpx.AsyncClient(timeout=600.0) as client:
+    # 本机 Provider 通信不读代理环境（NO_PROXY 里的 [::1] 会让 httpx 抛 InvalidURL，R-40）
+    async with local_provider_client(600.0) as client:
         try:
             resp = await client.post(f"{base_url}/v1/warmup")
             if resp.status_code == 200:

@@ -1,5 +1,7 @@
 import os
 
+from starlette.concurrency import run_in_threadpool
+
 from bobogen_service_kit.app import create_service_app
 
 from app.handler import F5TTSHandler
@@ -15,6 +17,7 @@ def create_app(test_mode: bool = False):
 
     @app.post("/v1/warmup")
     async def warmup():
-        return await handler.warmup()
+        # 首次加载会同步下载/加载权重（可能数分钟），放到线程池避免阻塞 /v1/health
+        return await run_in_threadpool(handler.warmup)
 
     return app

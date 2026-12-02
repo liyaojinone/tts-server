@@ -219,9 +219,9 @@ TIGER_DNR_EXAMPLE = _tiger_dnr_example("tiger-dnr")
 TTS_JSON_EXAMPLE = {
     "name": "TTS - JSON 合成",
     "request": {
-        "model": "f5_tts",
+        "model": "gpt_sovits_v2pro",
         "task": "tts.speech",
-        "input": {"text": "你好，测试成功。", "voice": "f5-default", "language": "zh"},
+        "input": {"text": "你好，测试成功。", "language": "zh"},
         "parameters": {
             "reference_audio": {"kind": "path", "path": "E:/audio/ref.wav"},
             "reference_text": "参考文本",
@@ -235,9 +235,9 @@ TTS_JSON_EXAMPLE = {
 TTS_MULTIPART_EXAMPLE = {
     "name": "TTS - multipart 上传参考音频",
     "request": {
-        "model": "f5_tts",
+        "model": "gpt_sovits_v2pro",
         "task": "tts.speech",
-        "input": {"text": "你好，测试成功。", "voice": "f5-default", "language": "zh"},
+        "input": {"text": "你好，测试成功。", "language": "zh"},
         "parameters": {"reference_audio": {"kind": "upload", "field": "ref_audio"}, "speed": 1.0},
         "output": {"format": "wav", "sample_rate": 24000},
     },

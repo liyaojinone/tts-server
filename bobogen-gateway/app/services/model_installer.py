@@ -9,14 +9,20 @@ model repositories in this module.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections import deque
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import fnmatch
+import inspect
 import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,11 +31,15 @@ import time
 import uuid
 import zipfile
 
+from app.services.proxy_env import add_no_proxy_hosts, apply_mirror_no_proxy, url_hostnames
 from app.services.model_source import (
     ModelSourceConfig,
     ModelSourceConfigError,
     ModelSourceConfigStore,
+    pip_index_candidates,
+    pip_index_label,
 )
+from app.services.pip_probe import probe_indexes, rank_indexes
 from app.services.huggingface_token import HuggingFaceTokenStore, requires_huggingface_token
 
 
@@ -40,24 +50,224 @@ class ModelInstallError(RuntimeError):
     """Raised when a model's fixed installation plan cannot be completed."""
 
 
-class ModelInstallBusyError(RuntimeError):
-    """Raised when another model resource task is already running."""
-
-    def __init__(self, job: dict):
-        super().__init__("另一个模型资源任务正在执行")
-        self.job = job
+class _GitCommandTimeoutError(ModelInstallError):
+    """git 命令超时；网络重试不会重放超时命令，避免重复等待半小时。"""
 
 
 @dataclass(frozen=True)
 class InstallProgress:
     step: str
     message: str
+    # 阶段内进度（0.0–1.0）；阶段本身不可估算时保持 None，客户端不显示百分比
+    fraction: float | None = None
+    # 传输进度（字节）与实时速度/剩余时间；无法估算时保持 None，客户端按需展示
+    transferred_bytes: int | None = None
+    total_bytes: int | None = None
+    bytes_per_second: float | None = None
+    eta_seconds: float | None = None
+
+
+# 下载速度的采样窗口。太快会跟着瞬时抖动跳变，太慢又对降速不敏感。
+_TRANSFER_RATE_WINDOW_SECONDS = 8.0
+
+
+class _TransferRateMeter:
+    """用滑动窗口估算传输速度和剩余时间。
+
+    只保留最近 ``window_seconds`` 内的 (时间, 字节) 采样点，速度取窗口内的
+    平均增量，避免把某一瞬间的抖动直接展示给用户；剩余时间由总字节数推算，
+    总量未知或速度不为正时返回 None。clock 可注入，便于测试。
+    """
+
+    def __init__(
+        self,
+        window_seconds: float = _TRANSFER_RATE_WINDOW_SECONDS,
+        clock: Callable[[], float] | None = None,
+    ):
+        self._window_seconds = window_seconds
+        self._clock = clock or time.monotonic
+        self._samples: deque[tuple[float, int]] = deque()
+
+    def sample(
+        self, transferred: int, total: int | None = None
+    ) -> tuple[float | None, float | None]:
+        """记录一次采样，返回 (每秒字节数, 预计剩余秒数)。"""
+
+        now = self._clock()
+        self._samples.append((now, int(transferred)))
+        cutoff = now - self._window_seconds
+        while len(self._samples) > 2 and self._samples[0][0] < cutoff:
+            self._samples.popleft()
+        if len(self._samples) < 2:
+            return None, None
+        first_at, first_bytes = self._samples[0]
+        elapsed = now - first_at
+        if elapsed <= 0:
+            return None, None
+        speed = (int(transferred) - first_bytes) / elapsed
+        if speed <= 0:
+            return None, None
+        speed = round(speed, 1)
+        if not total or total <= 0:
+            return speed, None
+        remaining = max(0, int(total) - int(transferred))
+        return speed, round(remaining / speed, 1)
 
 
 # 资源下载遇到网络抖动（SSL EOF、连接被重置等）时自动重试，
 # 避免一次瞬时抖动就让整次安装失败
 RESOURCE_DOWNLOAD_ATTEMPTS = 3
 RESOURCE_DOWNLOAD_RETRY_DELAY_SECONDS = 3
+
+# 「ModelScope 加速」开关（modelscope_enabled）打开时，对存在等价 ModelScope
+# 仓库的资源直接从国内源下载。
+# 实测 ModelScope 单连接可达 9.6~10.5 MB/s，而 hf-mirror 只有 0.084 MB/s，
+# 差了两个数量级。这里只用标准库 urllib，不引入 modelscope SDK（避免新增依赖，
+# 也避免 SDK 自带的缓存布局/断点续传行为变化影响受管目录）。
+MODELSCOPE_DEFAULT_HOST = "www.modelscope.cn"
+MODELSCOPE_DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB 分块，兼顾进度粒度与吞吐
+MODELSCOPE_DOWNLOAD_ATTEMPTS = 3
+MODELSCOPE_DOWNLOAD_RETRY_DELAY_SECONDS = 2.0
+# UI 状态列里提示回退时使用的固定文案（不暴露英文异常原文）
+MODELSCOPE_FALLBACK_MESSAGE = "ModelScope 下载失败，回退 Hugging Face 源"
+
+# 认证/权限类错误（受限 gated 仓库、无效令牌）重试不会成功。继续重试只会
+# 拖延失败时间，还会让用户误以为是网络抖动。命中这些标记时立即失败。
+_AUTH_ERROR_MARKERS = (
+    "gatedrepoerror",
+    "401 client error",
+    "403 client error",
+    "is restricted",
+    "please log in",
+)
+
+
+def _is_authentication_error(exc: BaseException) -> bool:
+    """判断异常是否为 Hugging Face 认证/权限类错误（gated 模型、无效 Token）。"""
+
+    parts: list[str] = []
+    current: BaseException | None = exc
+    seen = 0
+    # 顺着异常链（__cause__/__context__）收集类型与文本；限制层数防止环
+    while current is not None and seen < 6:
+        parts.append(f"{type(current).__name__}: {current}")
+        current = current.__cause__ or current.__context__
+        seen += 1
+    text = " | ".join(parts).lower()
+    return any(marker in text for marker in _AUTH_ERROR_MARKERS)
+
+# 源码克隆：单条 git 命令的超时，以及网络失败后的重试间隔。
+# 大型模型仓库（TIGER-DnR 约 70MB）在跨境链路上很容易中途断流，必须给
+# clone 一个明确上限，否则安装任务会永久卡住且没有任何反馈。
+GIT_COMMAND_TIMEOUT_SECONDS = 1800
+GIT_CLONE_RETRY_DELAYS_SECONDS = (5, 15)
+
+# 官方运行时预取权重（upstream_managed）的停滞判定。权重由 provider 进程
+# 自己下载，安装器只能旁观目录体积；跨境链路常见“连上了但完全不涨”，
+# 必须靠停滞检测把任务判失败，否则任务会一直挂着且用户看不到原因。
+PREFETCH_STALL_TIMEOUT_SECONDS = 900.0
+
+# git 的进度行；不同 git 版本可能只给出其中几个字段
+_GIT_PROGRESS_PATTERN = re.compile(
+    r"^(?P<phase>Enumerating objects|Counting objects|Compressing objects|"
+    r"Receiving objects|Resolving deltas|Updating files|Checking out files):\s+"
+    r"(?P<percent>\d+)%(?:\s*\((?P<current>\d+)/(?P<total>\d+)\))?"
+    r"(?:,\s*(?P<size>[\d.]+\s*[KMGTP]?i?B))?"
+    r"(?:\s*\|\s*(?P<speed>[\d.]+\s*[KMGTP]?i?B/s))?"
+)
+
+# “Receiving objects” 只占一次传输的一部分工作；把各阶段百分比映射到 0–1
+# 的加权区间，避免进度条从 100% 又跳回 0%。
+_GIT_PROGRESS_PHASE_RANGES = {
+    "Receiving objects": (0.0, 0.9),
+    "Resolving deltas": (0.9, 0.99),
+    "Updating files": (0.99, 1.0),
+    "Checking out files": (0.99, 1.0),
+}
+
+# git 进度行里的已传输大小/速度（如 "1.2 MiB"、"800 KiB/s"）换算成字节
+_GIT_SIZE_PATTERN = re.compile(r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[KMGTP]?i?B)")
+_GIT_SIZE_UNITS = {
+    "B": 1,
+    "KiB": 1024,
+    "MiB": 1024**2,
+    "GiB": 1024**3,
+    "TiB": 1024**4,
+    "PiB": 1024**5,
+    "KB": 1000,
+    "MB": 1000**2,
+    "GB": 1000**3,
+    "TB": 1000**4,
+    "PB": 1000**5,
+}
+
+
+def _parse_git_size(text: str | None) -> float | None:
+    """把 git 进度行中的大小文本换算成字节数，无法解析时返回 None。"""
+
+    if not text:
+        return None
+    match = _GIT_SIZE_PATTERN.search(text)
+    if match is None:
+        return None
+    multiplier = _GIT_SIZE_UNITS.get(match.group("unit"))
+    if multiplier is None:
+        return None
+    return float(match.group("value")) * multiplier
+
+
+def _remove_tree(path: Path) -> None:
+    """删除目录，并兼容 Windows 下 .git 内的只读文件。
+
+    shutil.rmtree(ignore_errors=True) 在 Windows 上遇到 .git 里的只读文件会
+    留下半删目录；后续重试 git clone 会直接报 "already exists and is not an
+    empty directory"，导致一次网络抖动让整次安装永久失败。
+    """
+
+    if not path.exists():
+        return
+
+    def _retry_writable(func, item, _exc_info) -> None:
+        try:
+            os.chmod(item, stat.S_IWRITE)
+            func(item)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=_retry_writable)
+
+
+def _git_environment() -> dict[str, str]:
+    """git 子进程环境：非交互 + 关闭 LFS 过滤。
+
+    随包 Git 运行时不含 git-lfs，而部分上游仓库用 LFS 存放示例音频等文件
+    （如 index-tts 的 examples/*.wav）。checkout 时 smudge 过滤器找不到
+    git-lfs 会直接失败，整次安装被示例资源阻断。安装器只需要源码与脚本，
+    不依赖 LFS 内容，因此统一关闭 LFS 过滤，检出指针文件即可。
+    """
+
+    env = os.environ.copy()
+    # 禁止 git 在需要凭据时等待终端输入，避免后台任务永久挂起
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    base = int(env.get("GIT_CONFIG_COUNT", "0") or "0")
+    extra = (
+        ("filter.lfs.process", ""),
+        ("filter.lfs.smudge", ""),
+        ("filter.lfs.clean", ""),
+        ("filter.lfs.required", "false"),
+    )
+    env["GIT_CONFIG_COUNT"] = str(base + len(extra))
+    for offset, (key, value) in enumerate(extra):
+        env[f"GIT_CONFIG_KEY_{base + offset}"] = key
+        env[f"GIT_CONFIG_VALUE_{base + offset}"] = value
+    return env
+
+
+def _is_pip_install(args: list[str]) -> bool:
+    """判断命令是否为 pip install（含 ``-m pip`` 形式）。"""
+
+    lowered = [arg.lower() for arg in args]
+    return "pip" in lowered and "install" in lowered
 
 
 def _stable_audio3_environment() -> dict:
@@ -87,6 +297,34 @@ def _stable_audio3_environment() -> dict:
     }
 
 
+_REQUIREMENT_NAME_PATTERN = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def _canonical_requirement_name(name: str) -> str:
+    """按 PEP 503 归一化包名，兼容 torch / Torch / torch_audio 等写法。"""
+
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _filter_requirements_text(text: str, excluded: Iterable[str]) -> str:
+    """复制上游 requirements 内容，但去掉由安装器单独安装的包。
+
+    CosyVoice 上游 requirements.txt 固定 torch==2.3.1（并通过 cu121 索引安装
+    cu121 轮子），而安装器必须先装仓库统一的 cu128 Torch。若不跳过这两行，
+    pip 会先下载一遍约 2.4GB 的 cu121 轮子，随后又被 cu128 强制覆盖。
+    这里只过滤包声明行，保留索引、注释与其余固定依赖，避免安装内容缺失。
+    """
+
+    excluded_names = {_canonical_requirement_name(name) for name in excluded}
+    kept: list[str] = []
+    for line in text.splitlines():
+        match = _REQUIREMENT_NAME_PATTERN.match(line)
+        if match and _canonical_requirement_name(match.group(1)) in excluded_names:
+            continue
+        kept.append(line)
+    return "\n".join(kept).rstrip("\n") + "\n"
+
+
 # Every upstream revision used by the installer is written in this manifest.
 # Existing repositories are never pulled or replaced by the page.  A future
 # service release changes this manifest explicitly.
@@ -99,6 +337,14 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
         },
         "environment": {
             "venv_dir": "services/cosyvoice-service/.venv",
+            # 上游 requirements.txt 固定 torch==2.3.1 且声明 cu121 索引；安装器
+            # 先装仓库统一的 cu128 Torch，再按这份过滤副本安装其余依赖，避免
+            # 同一套约 2.4GB 的 Torch 轮子被下载两次。
+            "filtered_requirements": {
+                "source": "models/cosyvoice/repo/requirements.txt",
+                "target": "runtime/model-install-state/cosyvoice2-requirements.txt",
+                "exclude": ("torch", "torchaudio"),
+            },
             "setup_commands": [
                 ["{python}", "-m", "pip", "install", "-U", "pip"],
                 # setuptools<81 提供 pkg_resources，供 openai-whisper 的构建使用
@@ -115,23 +361,26 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                     "--no-build-isolation",
                     "--no-deps",
                 ],
-                ["{python}", "-m", "pip", "install", "-r", "models/cosyvoice/repo/requirements.txt"],
-                # CosyVoice upstream pins cu121 Torch 2.3.1.  The portable
-                # Windows bundle uses the repository-wide cu128 runtime; both
-                # binary packages must be replaced together to keep their ABI
-                # and CUDA runtime compatible.  Keep the rest of CosyVoice's
-                # pinned dependencies from requirements.txt unchanged.
+                # 先安装仓库统一的 cu128 Torch。上游 requirements.txt 固定的
+                # cu121 torch/torchaudio 由过滤副本跳过，最终版本保持不变。
                 [
                     "{python}",
                     "-m",
                     "pip",
                     "install",
-                    "--force-reinstall",
-                    "--no-deps",
                     "torch==2.11.0+cu128",
                     "torchaudio==2.11.0+cu128",
                     "--index-url",
                     "https://download.pytorch.org/whl/cu128",
+                ],
+                # requirements 过滤副本：保留除 torch/torchaudio 外的全部固定依赖
+                [
+                    "{python}",
+                    "-m",
+                    "pip",
+                    "install",
+                    "-r",
+                    "runtime/model-install-state/cosyvoice2-requirements.txt",
                 ],
                 # torchaudio 2.11 delegates audio decoding to TorchCodec.  Pin
                 # the bridge to the version verified with the portable cu128
@@ -154,71 +403,16 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 # TorchCodec loads FFmpeg's shared libraries at runtime; keep
                 # the same portable FFmpeg payload used by the other local
                 # audio services inside CosyVoice's service environment.
+                # 固定到 FFmpeg-Builds/FFmpeg-Builds 长期保留的 monthly
+                # autobuild（仓库已从 BtbN 更名，旧 GitHub API asset 已失效）
                 "kind": "ffmpeg_shared_zip",
-                "url": "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/assets/561416198",
-                "sha256": "0968af68d5b2009c62bf726d6a9530c234bd3e158102823a8e7ee7f799257460",
-                "cache_path": "runtime/model-download-cache/ffmpeg-win64-lgpl-shared-20260913.zip",
+                "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n8.1.3-27-g8dca1586f4-win64-lgpl-shared-8.1.zip",
+                "sha256": "5cef7bc48e513f3cee7c881e8b2999d835541edb1846c3e89443a67f8f8556ab",
+                "cache_path": "runtime/model-download-cache/ffmpeg-n8.1-win64-lgpl-shared-20261031.zip",
                 "target": "services/cosyvoice-service/.venv/ffmpeg",
-                "package_glob": "ffmpeg-*-win64-lgpl-shared",
+                "package_glob": "ffmpeg-*-win64-lgpl-shared-*",
             },
         ],
-    },
-    "f5_tts": {
-        "source": {
-            "url": "https://github.com/SWivid/F5-TTS.git",
-            "target": "models/f5-tts/repo",
-            "revision": "9c614e9657089213efc6a7421b30630be138a3f5",
-        },
-        "environment": {
-            "venv_dir": "services/f5tts-service/.venv",
-            "setup_commands": [
-                ["{python}", "-m", "pip", "install", "-U", "pip"],
-                ["{python}", "-m", "pip", "install", "torch", "torchaudio", "--index-url", "https://download.pytorch.org/whl/cu128"],
-                # F5-TTS 推理运行期依赖；不装 gradio/torchcodec/bitsandbytes 等
-                # 训练与 CLI 专用包（Windows 上易构建失败），本体用 --no-deps 安装
-                [
-                    "{python}",
-                    "-m",
-                    "pip",
-                    "install",
-                    "transformers",
-                    "vocos",
-                    "cached_path",
-                    "ema_pytorch",
-                    "torchdiffeq",
-                    "x_transformers",
-                    "datasets",
-                    "accelerate",
-                    "wandb",
-                    "pypinyin",
-                    "rjieba",
-                    "unidecode",
-                    "librosa",
-                    "soundfile",
-                    "pydub",
-                    "matplotlib",
-                    "numpy",
-                    "hydra-core",
-                    "omegaconf",
-                    "safetensors",
-                    "transformers_stream_generator",
-                    "tqdm",
-                    "huggingface_hub",
-                ],
-                ["{python}", "-m", "pip", "install", "-e", "bobogen-protocol"],
-                ["{python}", "-m", "pip", "install", "-e", "bobogen-service-kit"],
-                ["{python}", "-m", "pip", "install", "-e", "models/f5-tts/repo", "--no-deps"],
-                ["{python}", "-m", "pip", "install", "-e", "services/f5tts-service"],
-            ],
-        },
-        "runtime": {
-            "model_id": "f5_tts",
-            "hf_repo_id": "SWivid/F5-TTS",
-            "cwd": "services/f5tts-service",
-            "entrypoint": "services/f5tts-service/start.ps1",
-        },
-        "installation_marker": "runtime/model-install-state/f5_tts.json",
-        "resources": [],
     },
     "gpt_sovits_v2pro": {
         "source": {
@@ -247,11 +441,11 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
         "resources": [
             {
                 "kind": "ffmpeg_shared_zip",
-                "url": "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/assets/561416198",
-                "sha256": "0968af68d5b2009c62bf726d6a9530c234bd3e158102823a8e7ee7f799257460",
-                "cache_path": "runtime/model-download-cache/ffmpeg-win64-lgpl-shared-20260913.zip",
+                "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n8.1.3-27-g8dca1586f4-win64-lgpl-shared-8.1.zip",
+                "sha256": "5cef7bc48e513f3cee7c881e8b2999d835541edb1846c3e89443a67f8f8556ab",
+                "cache_path": "runtime/model-download-cache/ffmpeg-n8.1-win64-lgpl-shared-20261031.zip",
                 "target": "services/gptsovits-service/.venv/ffmpeg",
-                "package_glob": "ffmpeg-*-win64-lgpl-shared",
+                "package_glob": "ffmpeg-*-win64-lgpl-shared-*",
             },
             {
                 "kind": "url_zip_extract",
@@ -346,6 +540,8 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "IndexTeam/IndexTTS-2",
                 "revision": "740dcaff396282ffb241903d150ac011cd4b1ede",
                 "target": "models/index-tts/checkpoints",
+                # 镜像加速时改从 ModelScope 下同名仓库（实测 5622.69 MiB，与 HF
+                # 锁定 commit 的文件清单/体积一致）
             },
             # 官方运行时 infer_v2 会另外从 Hugging Face 取以下权重；
             # 全部预置到项目内缓存（HF_HOME=models/index-tts/hf-home），
@@ -360,6 +556,8 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "revision": "da985ba0987f70aaeb84a80f2851cfac8c697a7b",
                 "cache_dir": "models/index-tts/hf-home/hub",
                 "allow_patterns": ["*.json", "model.safetensors"],
+                # MS 同名仓库实测 4435.73 MiB（含未使用的 conformer_shaw.pt），
+                # allow_patterns 同样生效，只取 model.safetensors 与 json
             },
             {
                 "kind": "hf_snapshot_cache",
@@ -367,7 +565,15 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "revision": "265c6cef07625665d0c28d2faafb1415562379dc",
                 "cache_dir": "models/index-tts/hf-home/hub",
                 "allow_patterns": ["semantic_codec/*"],
+                # MS 同名仓库实测 6276.15 MiB，semantic_codec/ 子树一致
             },
+            # 下面两个仓库在 ModelScope 上没有等价仓库，只能继续走 Hugging Face：
+            # - funasr/campplus：MS 的 funasr/campplus、AI-ModelScope/campplus、
+            #   AI-ModelScope/funasr_campplus 均 404；iic/speech_campplus_sv_zh-cn_16k-common
+            #   是 ModelScope pipeline 布局（多 examples/、requirements.txt），
+            #   不是 HF 等价仓库，硬指过去会让运行期 from_pretrained 失败
+            # - nvidia/bigvgan_v2_22khz_80band_256x：MS 同名仓库与 AI-ModelScope/
+            #   镜像名均 404
             {
                 "kind": "hf_snapshot_cache",
                 "repo_id": "funasr/campplus",
@@ -379,6 +585,69 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "nvidia/bigvgan_v2_22khz_80band_256x",
                 "revision": "633ff708ed5b74903e86ff1298cf4a98e921c513",
                 "cache_dir": "models/index-tts/hf-home/hub",
+                # 推理只读 bigvgan_generator.pt 与 config.json（indextts/BigVGAN/
+                # bigvgan.py:511 硬编码该文件名）；仓库里另外 3.2G 是判别器
+                # 优化器等训练产物，不参与推理，没必要下载。
+                "allow_patterns": ["config.json", "bigvgan_generator.pt"],
+            },
+        ],
+    },
+    "index_tts_2_5": {
+        "source": {
+            "url": "https://github.com/index-tts/index-tts.git",
+            "target": "models/index-tts-2_5/repo",
+            "revision": "d9e41aac89fd00b3d71497fddb287b7f24613712",
+        },
+        "environment": {
+            "venv_dir": "services/index-tts-2_5-service/.venv",
+            "setup_commands": [
+                ["{python}", "-m", "pip", "install", "-U", "pip", "setuptools", "wheel"],
+                ["{python}", "-m", "pip", "install", "cython==3.0.7"],
+                [
+                    "{python}",
+                    "-m",
+                    "pip",
+                    "install",
+                    "torch==2.8.*",
+                    "torchaudio==2.8.*",
+                    "--index-url",
+                    "https://download.pytorch.org/whl/cu128",
+                ],
+                ["{python}", "-m", "pip", "install", "-e", "models/index-tts-2_5/repo"],
+                ["{python}", "-m", "pip", "install", "-e", "bobogen-protocol"],
+                ["{python}", "-m", "pip", "install", "-e", "bobogen-service-kit"],
+                ["{python}", "-m", "pip", "install", "-e", "services/index-tts-2_5-service"],
+            ],
+        },
+        "installation_marker": "runtime/model-install-state/index_tts_2_5.json",
+        "resources": [
+            {
+                "kind": "hf_snapshot_local",
+                "repo_id": "IndexTeam/IndexTTS-2.5",
+                "revision": "c39ce5ba981572cb187443877ff559dfb246ce63",
+                "target": "models/index-tts-2_5/checkpoints",
+            },
+            # IndexTTS-2.5 运行时 infer_v2_5 直接读取 checkpoints/hf_cache 下的本地目录
+            {
+                "kind": "hf_snapshot_local",
+                "repo_id": "facebook/w2v-bert-2.0",
+                "revision": "da985ba0987f70aaeb84a80f2851cfac8c697a7b",
+                "target": "models/index-tts-2_5/checkpoints/hf_cache/w2v-bert-2.0",
+                "allow_patterns": ["*.json", "model.safetensors"],
+            },
+            {
+                "kind": "hf_snapshot_local",
+                "repo_id": "funasr/campplus",
+                "revision": "e4b6ede7ce16997aff4ae69fbca1f0175e2afede",
+                "target": "models/index-tts-2_5/checkpoints/hf_cache",
+                "allow_patterns": ["campplus_cn_common.bin"],
+            },
+            {
+                "kind": "hf_snapshot_local",
+                "repo_id": "nvidia/bigvgan_v2_22khz_80band_256x",
+                "revision": "633ff708ed5b74903e86ff1298cf4a98e921c513",
+                "target": "models/index-tts-2_5/checkpoints/hf_cache/bigvgan",
+                "allow_patterns": ["config.json", "bigvgan_generator.pt"],
             },
         ],
     },
@@ -427,6 +696,9 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "openbmb/VoxCPM2",
                 "revision": "e8b928065859f2869644c1e2881cbd21f888c659",
                 "target": "models/voxcpm/checkpoints",
+                # 镜像加速时从 ModelScope 同名仓库下载；MS master 实测与 HF 锁定
+                # commit 的 8 个文件体积完全一致，仅多一个 tokenization_voxcpm2.py
+                # （Python 分词扩展，权重加载不读它），按需求仍以 master 为准
             }
         ],
     },
@@ -445,6 +717,10 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "stabilityai/stable-audio-3-small-sfx",
                 "revision": "ae12755283df9d62ca39a9b050a39a0b607b8c20",
                 "cache_dir": "models/stable-audio-3/hf-home/hub",
+                # 该仓库在 HF 是受限（gated）模型，需要用户 Token；ModelScope 上
+                # 同名仓库公开可下（实测 resolve/master/model_config.json 与
+                # LICENSE.md 均 200，无需任何凭据，体积 3331.74 MiB），所以镜像
+                # 加速开启时 gated 限制被这条路径自然绕过，无需 GatedRepo 处理
             }
         ],
     },
@@ -462,6 +738,10 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "stabilityai/stable-audio-3-small-music",
                 "revision": "0fef1392cd842149a2b6d445e181c97608faac06",
                 "cache_dir": "models/stable-audio-3/hf-home/hub",
+                # 该仓库在 HF 是受限（gated）模型，需要用户 Token；ModelScope 上
+                # 同名仓库公开可下（实测 resolve/master/model_config.json 与
+                # LICENSE.md 均 200，无需任何凭据，体积 3331.74 MiB），所以镜像
+                # 加速开启时 gated 限制被这条路径自然绕过，无需 GatedRepo 处理
             }
         ],
     },
@@ -479,6 +759,10 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "stabilityai/stable-audio-3-medium",
                 "revision": "27b5a21b791b1b033d193a9e1e3ce78493f102f9",
                 "cache_dir": "models/stable-audio-3/hf-home/hub",
+                # 该仓库在 HF 是受限（gated）模型，需要用户 Token；ModelScope 上
+                # 同名仓库公开可下（实测 resolve/master/model_config.json 与
+                # LICENSE.md 均 200，无需任何凭据，体积 9961.43 MiB），所以镜像
+                # 加速开启时 gated 限制被这条路径自然绕过，无需 GatedRepo 处理
             }
         ],
     },
@@ -505,7 +789,19 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
             "entrypoint": "services/qwen3-asr-service/start.ps1",
         },
         "installation_marker": "runtime/model-install-state/qwen3_asr_0_6b.json",
-        "resources": [],
+        # 权重原本由 provider 首次加载时才按需下载（走 HF，国内极慢）。这里预置到
+        # provider 运行期使用的 HF 缓存（start.ps1 的 HF_HUB_CACHE 就是
+        # models/qwen3-asr/hf-home/hub），运行期零改动即可离线命中；三条模型共用
+        # 同一个 hub 目录，但落在各自 models--<owner>--<name> 子树下，互不冲突。
+        "resources": [
+            {
+                "kind": "hf_snapshot_cache",
+                "repo_id": "Qwen/Qwen3-ASR-0.6B",
+                "revision": "5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
+                "cache_dir": "models/qwen3-asr/hf-home/hub",
+                # MS 同名仓库实测 1793.50 MiB，与 HF 锁定 commit 的文件清单一致
+            }
+        ],
     },
     "qwen3_asr_1_7b": {
         "source": {
@@ -530,7 +826,19 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
             "entrypoint": "services/qwen3-asr-service/start.ps1",
         },
         "installation_marker": "runtime/model-install-state/qwen3_asr_1_7b.json",
-        "resources": [],
+        # 权重原本由 provider 首次加载时才按需下载（走 HF，国内极慢）。这里预置到
+        # provider 运行期使用的 HF 缓存（start.ps1 的 HF_HUB_CACHE 就是
+        # models/qwen3-asr/hf-home/hub），运行期零改动即可离线命中；三条模型共用
+        # 同一个 hub 目录，但落在各自 models--<owner>--<name> 子树下，互不冲突。
+        "resources": [
+            {
+                "kind": "hf_snapshot_cache",
+                "repo_id": "Qwen/Qwen3-ASR-1.7B",
+                "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5",
+                "cache_dir": "models/qwen3-asr/hf-home/hub",
+                # MS 同名仓库实测 4485.24 MiB，与 HF 锁定 commit 的文件清单一致
+            }
+        ],
     },
     "qwen3_forced_aligner_0_6b": {
         "source": {
@@ -547,7 +855,9 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 ["{python}", "-m", "pip", "install", "-e", "models/qwen3-asr/repo", "--no-deps"],
                 ["{python}", "-m", "pip", "install", "-e", "services/qwen3-asr-service"],
                 ["{python}", "-m", "pip", "install", "accelerate", "librosa", "soundfile", "nagisa", "soynlp"],
-                ["{python}", "-m", "pip", "install", "git+https://github.com/huggingface/transformers"],
+                # 钉稳定版而不是 git+main：git+GitHub 在弱网下会把整个安装卡死（实测卡 10 分钟以上），
+                # 且无法走 pip 镜像；transformers 5.22.2 已包含 Qwen3ASRForTokenClassification（aligner 必需）。
+                ["{python}", "-m", "pip", "install", "transformers==5.22.2"],
             ],
         },
         "runtime": {
@@ -557,7 +867,26 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
             "entrypoint": "services/qwen3-asr-service/start.ps1",
         },
         "installation_marker": "runtime/model-install-state/qwen3_forced_aligner_0_6b.json",
-        "resources": [],
+        # 权重预置到 provider 运行期使用的 HF 缓存（HF_HUB_CACHE 同 ASR）。
+        # 关于 aligner 的 ModelScope 仓库核查（重要）：
+        # - MS 的 Qwen/Qwen3-ForcedAligner-0.6B 不是 HF 格式：config.json 的
+        #   model_type="qwen3_asr"、architectures=["Qwen3ASRForConditionalGeneration"]，
+        #   缺 processor_config.json 与 tokenizer.json（只有 preprocessor_config.json/
+        #   vocab.json/merges.txt）。而运行期用 AutoProcessor +
+        #   AutoModelForTokenClassification.from_pretrained，硬指过去会直接失败，
+        #   所以这条仓库不能映射。
+        # - MS 上另有 Qwen/Qwen3-ForcedAligner-0.6B-hf，文件清单与 HF 的 -hf 仓库
+        #   完全一致（含 processor_config.json、tokenizer.json、chat_template.jinja，
+        #   architectures=Qwen3ASRForTokenClassification，model.safetensors
+        #   1835545960 字节），因此映射到该 -hf 仓库。
+        "resources": [
+            {
+                "kind": "hf_snapshot_cache",
+                "repo_id": "Qwen/Qwen3-ForcedAligner-0.6B-hf",
+                "revision": "c07281df297b9905d24a508279258cccf987a064",
+                "cache_dir": "models/qwen3-asr/hf-home/hub",
+            }
+        ],
     },
     "campplus_speaker_diarization": {
         "environment": {
@@ -642,11 +971,11 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 # 服务解码音频时调用 ffmpeg 命令行，必须随目录自带一份，
                 # 否则整目录拷贝到没有系统 ffmpeg 的机器上无法运行
                 "kind": "ffmpeg_shared_zip",
-                "url": "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/assets/561416198",
-                "sha256": "0968af68d5b2009c62bf726d6a9530c234bd3e158102823a8e7ee7f799257460",
-                "cache_path": "runtime/model-download-cache/ffmpeg-win64-lgpl-shared-20260913.zip",
+                "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n8.1.3-27-g8dca1586f4-win64-lgpl-shared-8.1.zip",
+                "sha256": "5cef7bc48e513f3cee7c881e8b2999d835541edb1846c3e89443a67f8f8556ab",
+                "cache_path": "runtime/model-download-cache/ffmpeg-n8.1-win64-lgpl-shared-20261031.zip",
                 "target": "services/tiger-dnr-service/.venv/ffmpeg",
-                "package_glob": "ffmpeg-*-win64-lgpl-shared",
+                "package_glob": "ffmpeg-*-win64-lgpl-shared-*",
             },
             {
                 "kind": "hf_snapshot_cache",
@@ -697,6 +1026,35 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _progress_fraction(value: float | None) -> float | None:
+    """把阶段进度裁剪到 0.0–1.0，保留 4 位小数便于 JSON 展示。"""
+
+    if value is None:
+        return None
+    return round(max(0.0, min(1.0, float(value))), 4)
+
+
+def _progress_snapshot(
+    fraction: float | None,
+    message: str,
+    *,
+    transferred_bytes: int | None = None,
+    total_bytes: int | None = None,
+    bytes_per_second: float | None = None,
+    eta_seconds: float | None = None,
+) -> dict:
+    """构造 job.progress：fraction/message 保持旧语义，字节/速度/ETA 未知时为 None。"""
+
+    return {
+        "fraction": _progress_fraction(fraction),
+        "message": message,
+        "transferred_bytes": transferred_bytes,
+        "total_bytes": total_bytes,
+        "bytes_per_second": bytes_per_second,
+        "eta_seconds": eta_seconds,
+    }
+
+
 class ModelInstaller:
     """Execute one allow-listed model resource plan inside ``repo_root``."""
 
@@ -704,6 +1062,9 @@ class ModelInstaller:
         self.repo_root = repo_root.resolve()
         self._source_config = ModelSourceConfig()
         self._hf_token: str | None = None
+        # pip 索引测速结果缓存：(单调时钟, 排序后的地址)。同一次安装内复用，
+        # 避免每条依赖命令都重新探测一遍。
+        self._pip_index_cache: tuple[float, list[str]] | None = None
 
     def run(
         self,
@@ -718,6 +1079,7 @@ class ModelInstaller:
             raise ModelInstallError(f"不支持的资源操作: {operation}")
 
         self._source_config = self._resolve_source_config(mirror, source_config)
+        self._pip_index_cache = None
 
         # Hugging Face 的 xet 传输在部分网络下会长时间卡住（并发被压到 1、
         # 反复重试却不落盘）。默认关闭，改用普通 HTTPS 下载；如需启用可显式
@@ -781,6 +1143,9 @@ class ModelInstaller:
                     self._download_resource(resource, progress)
                 except Exception as exc:  # 网络类错误统一重试
                     last_error = exc
+                    if _is_authentication_error(exc):
+                        # gated 仓库/无效令牌：重试不会成功，直接进入失败处理
+                        break
                     if attempt < RESOURCE_DOWNLOAD_ATTEMPTS:
                         delay = RESOURCE_DOWNLOAD_RETRY_DELAY_SECONDS * attempt
                         progress(
@@ -880,24 +1245,71 @@ class ModelInstaller:
         if mirror is None:
             return ModelSourceConfig()
         try:
+            # 老接口的 mirror 参数等价于「总开关打开」：两个新开关同时生效，
+            # 保持改造前的行为（HF 走镜像 + pip 走镜像）。
             return ModelSourceConfig.from_mapping(
                 {
-                    "enabled": bool(mirror),
+                    "modelscope_enabled": bool(mirror),
+                    "pip_mirror_enabled": bool(mirror),
                     "hf_endpoint": mirror or None,
                 }
             )
         except ModelSourceConfigError as exc:
             raise ModelInstallError(str(exc)) from exc
 
+    def _stop_stale_venv_processes(self, venv_dir: Path) -> None:
+        """结束可执行文件位于该虚拟环境内的残留进程。
+
+        gateway 被强制结束（或用户点停止）后，pip / git 子进程可能变成孤儿继续运行，
+        锁住 venv 内的 python.exe，导致重建虚拟环境时删不掉目录、安装永久失败。
+        这里只终止路径落在该 venv 下的进程，不碰其它 Python。
+        """
+
+        if os.name != "nt":
+            return
+        script = (
+            "$items = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and "
+            "$_.ExecutablePath.StartsWith($env:BOBOGEN_VENV_PATH, 'IgnoreCase') }; "
+            "$items | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; "
+            "$_.ProcessId }"
+        )
+        env = os.environ.copy()
+        env["BOBOGEN_VENV_PATH"] = str(venv_dir)
+        try:
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                env=env,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        ended = [line.strip() for line in (result.stdout or "").splitlines() if line.strip().isdigit()]
+        if ended:
+            LOGGER.warning("结束占用虚拟环境的残留进程: %s", ", ".join(ended))
+
     def _ensure_environment(self, env_config: dict, progress: ProgressCallback) -> Path:
         venv_dir = self._safe_path(env_config["venv_dir"])
         python_exe = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        config_file = venv_dir / "pyvenv.cfg"
+        if python_exe.is_file() and not config_file.is_file():
+            # 半成品虚拟环境（只剩 python.exe、缺 pyvenv.cfg）启动时直接报 "No pyvenv.cfg file"（退出码 106），
+            # 后面每条依赖命令都会失败；只看 python.exe 是否存在会让这种状态永远无法自愈，因此在这里重建。
+            progress(InstallProgress("environment", "检测到不完整的 Python 虚拟环境，正在重新创建"))
+            self._stop_stale_venv_processes(venv_dir)
+            _remove_tree(venv_dir)
+            if python_exe.exists():
+                raise ModelInstallError(
+                    f"无法删除残留的虚拟环境: {venv_dir}（请关闭占用该目录的程序后重试）"
+                )
         if not python_exe.is_file():
             progress(InstallProgress("environment", f"创建 Python 虚拟环境: {venv_dir}"))
             venv_dir.parent.mkdir(parents=True, exist_ok=True)
             self._run_command([sys.executable, "-m", "venv", str(venv_dir)], self.repo_root, progress)
-        if not python_exe.is_file():
-            raise ModelInstallError(f"虚拟环境创建后未找到 Python 可执行文件: {python_exe}")
+        if not python_exe.is_file() or not config_file.is_file():
+            raise ModelInstallError(f"虚拟环境创建失败: {venv_dir}（缺少 python.exe 或 pyvenv.cfg）")
         return python_exe
 
     def _install_dependencies(
@@ -908,14 +1320,32 @@ class ModelInstaller:
         mirror: str | None = None,
     ) -> None:
         setup_commands = env_config.get("setup_commands", [])
+        filtered_requirements = env_config.get("filtered_requirements")
+        if filtered_requirements:
+            self._prepare_filtered_requirements(filtered_requirements, progress)
         env = os.environ.copy()
         if mirror:
             env["HF_ENDPOINT"] = mirror
-        elif self._source_config.enabled:
+        elif self._source_config.modelscope_enabled:
             if self._source_config.hf_endpoint:
                 env["HF_ENDPOINT"] = self._source_config.hf_endpoint
             if self._source_config.modelscope_domain:
                 env["MODELSCOPE_DOMAIN"] = self._source_config.modelscope_domain
+        # pip 镜像与模型源完全独立：只由 pip_mirror_enabled 决定。
+        # 这里只注入环境变量，不修改 setup_commands 里的 --index-url。
+        if self._source_config.pip_mirror_enabled and self._source_config.pip_index_url:
+            env["PIP_INDEX_URL"] = self._source_config.pip_index_url
+        # 境内源必须绕过本机代理：pip 会继承系统代理，把阿里云等境内镜像绕到
+        # 境外出口（实测 51 KB/s，直连可达数 MB/s）。download.pytorch.org 等
+        # 境外源不在名单内，仍按原样走代理。
+        add_no_proxy_hosts(
+            env,
+            url_hostnames(
+                env.get("HF_ENDPOINT"),
+                env.get("MODELSCOPE_DOMAIN"),
+                env.get("PIP_INDEX_URL"),
+            ),
+        )
         for cmd in setup_commands:
             resolved_cmd = []
             for arg in cmd:
@@ -926,7 +1356,110 @@ class ModelInstaller:
                 else:
                     resolved_cmd.append(arg)
             progress(InstallProgress("dependencies", f"执行依赖命令: {' '.join(resolved_cmd)}"))
-            self._run_command(resolved_cmd, self.repo_root, progress, env=env)
+            self._run_pip_command(resolved_cmd, env, progress)
+
+    def _pip_index_candidates(self) -> list[str]:
+        """当前配置下可参与选源的 pip 索引；未开镜像时返回空。"""
+
+        if not (self._source_config.pip_mirror_enabled and self._source_config.pip_index_url):
+            return []
+        return pip_index_candidates(self._source_config.pip_index_url)
+
+    def _ordered_pip_indexes(
+        self,
+        candidates: list[str],
+        progress: ProgressCallback,
+    ) -> list[str]:
+        """按实测吞吐给候选源排序，测速不可用时退回原始顺序。"""
+
+        cached = self._pip_index_cache
+        if cached is not None and time.monotonic() - cached[0] < 600:
+            return cached[1]
+        if os.environ.get("BOBOGEN_PIP_PROBE", "1") == "0":
+            return candidates
+        try:
+            results = probe_indexes(candidates)
+        except Exception as exc:  # noqa: BLE001 - 探测失败不应阻断安装
+            LOGGER.warning("pip 索引测速失败，按默认顺序尝试: %s", exc)
+            return candidates
+        ordered = rank_indexes(results, candidates)
+        parts: list[str] = []
+        for result in results:
+            label = pip_index_label(str(result.get("url")))
+            rate = result.get("bytes_per_second")
+            if result.get("ok") and isinstance(rate, int):
+                parts.append(f"{label} {rate / 1024:.0f} KB/s")
+            else:
+                parts.append(f"{label} 不可用")
+        progress(InstallProgress("dependencies", "pip 源实测: " + "，".join(parts)))
+        self._pip_index_cache = (time.monotonic(), ordered)
+        return ordered
+
+    def _run_pip_command(
+        self,
+        args: list[str],
+        env: dict[str, str],
+        progress: ProgressCallback,
+    ) -> None:
+        """执行 pip 命令：按实测顺序选源，失败时自动换下一个。
+
+        带显式 ``--index-url`` 的命令（例如 torch 的官方下载站）不参与换源，
+        否则会覆盖调用方明确指定的源。
+        """
+
+        candidates = self._pip_index_candidates()
+        has_explicit_index = any(
+            arg in ("-i", "--index-url") or arg.startswith("--index-url=")
+            for arg in args
+        )
+        if not candidates or has_explicit_index or not _is_pip_install(args):
+            self._run_command(args, self.repo_root, progress, env=env)
+            return
+        ordered = self._ordered_pip_indexes(candidates, progress)
+        last_error: ModelInstallError | None = None
+        for position, index_url in enumerate(ordered, start=1):
+            attempt_env = dict(env)
+            attempt_env["PIP_INDEX_URL"] = index_url
+            add_no_proxy_hosts(attempt_env, url_hostnames(index_url))
+            label = pip_index_label(index_url)
+            if position > 1:
+                progress(InstallProgress("dependencies", f"改用备用 pip 源重试: {label}"))
+            try:
+                self._run_command(args, self.repo_root, progress, env=attempt_env)
+                return
+            except ModelInstallError as exc:
+                last_error = exc
+                LOGGER.warning("pip 源 %s 安装失败: %s", label, exc)
+                progress(InstallProgress("dependencies", f"pip 源 {label} 失败，尝试下一个"))
+        assert last_error is not None
+        raise last_error
+
+    def _prepare_filtered_requirements(self, spec: dict, progress: ProgressCallback) -> None:
+        """生成去掉指定包的上游 requirements 副本，供 pip 安装其余依赖。"""
+
+        source = self._safe_path(spec["source"])
+        target = self._safe_path(spec["target"])
+        excluded = [str(name) for name in spec.get("exclude", ())]
+        try:
+            text = source.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ModelInstallError(f"无法读取上游依赖清单: {source}") from exc
+
+        filtered = _filter_requirements_text(text, excluded)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_name(f".{target.name}.part")
+        try:
+            partial.write_text(filtered, encoding="utf-8")
+            partial.replace(target)
+        except OSError as exc:
+            partial.unlink(missing_ok=True)
+            raise ModelInstallError(f"无法写入依赖清单: {target}") from exc
+        progress(
+            InstallProgress(
+                "dependencies",
+                f"生成依赖清单（跳过 {'、'.join(excluded)}）: {target.name}",
+            )
+        )
 
     def _safe_path(self, relative_path: str) -> Path:
         candidate = (self.repo_root / relative_path).resolve()
@@ -958,8 +1491,7 @@ class ModelInstaller:
         staging_target = staging_parent / "repo"
         progress(InstallProgress("source", f"克隆官方仓库并切换到固定版本 {revision[:8]}"))
         try:
-            self._run_command(["git", "clone", source["url"], str(staging_target)], self.repo_root, progress)
-            self._run_command(["git", "-C", str(staging_target), "checkout", "--detach", revision], self.repo_root, progress)
+            self._clone_source_pinned(source["url"], staging_target, revision, progress)
             self._init_submodules(staging_target, progress)
             if target.exists():
                 # The target was verified empty above.  Leave a non-empty path
@@ -969,16 +1501,298 @@ class ModelInstaller:
                 target.rmdir()
             staging_target.replace(target)
         finally:
-            shutil.rmtree(staging_parent, ignore_errors=True)
+            _remove_tree(staging_parent)
+
+    def _clone_source_pinned(
+        self,
+        url: str,
+        staging_target: Path,
+        revision: str,
+        progress: ProgressCallback,
+    ) -> None:
+        """浅克隆固定版本；浅克隆拿不到该提交时回退为完整克隆。"""
+
+        # 只取默认分支末端 + 目标提交，避免把整个仓库历史（大仓库可达数百
+        # MB）都下载下来；--progress 让 git 在 stderr 周期性输出进度，供下面
+        # 解析成百分比和速度。
+        self._retry_git_clone(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--no-tags",
+                "--single-branch",
+                "--progress",
+                url,
+                str(staging_target),
+            ],
+            staging_target,
+            progress,
+            "克隆官方仓库",
+        )
+        # 浅克隆默认只包含默认分支 HEAD；清单锁定的往往是历史提交，因此再按
+        # 提交单独 fetch。部分服务端会拒绝按 SHA 浅拉取单个提交，失败时忽略，
+        # 交给 checkout 判断（HEAD 可能正好就是目标版本）。
+        try:
+            self._run_git_command(
+                [
+                    "git",
+                    "-C",
+                    str(staging_target),
+                    "fetch",
+                    "--depth",
+                    "1",
+                    "--progress",
+                    "origin",
+                    revision,
+                ],
+                progress,
+                label="拉取固定版本提交",
+                parse_progress=True,
+            )
+        except _GitCommandTimeoutError:
+            progress(
+                InstallProgress("source", f"拉取固定版本提交超时，尝试直接切换到 {revision[:8]}")
+            )
+        except ModelInstallError as exc:
+            progress(
+                InstallProgress(
+                    "source",
+                    f"服务端未返回固定版本提交，尝试直接切换到 {revision[:8]}: {exc}",
+                )
+            )
+
+        try:
+            self._run_git_command(
+                ["git", "-C", str(staging_target), "checkout", "--detach", revision],
+                progress,
+                label=f"切换到固定版本 {revision[:8]}",
+                parse_progress=True,
+            )
+        except ModelInstallError as exc:
+            # 目标提交不在浅克隆历史里（清单指向更早的 tag/commit）时，删除
+            # staging 后回退为完整克隆再试一次。
+            progress(
+                InstallProgress(
+                    "source",
+                    f"浅克隆不包含固定版本 {revision[:8]}，回退为完整克隆: {exc}",
+                )
+            )
+            _remove_tree(staging_target)
+            self._retry_git_clone(
+                ["git", "clone", "--progress", url, str(staging_target)],
+                staging_target,
+                progress,
+                "完整克隆官方仓库",
+            )
+            self._run_git_command(
+                ["git", "-C", str(staging_target), "checkout", "--detach", revision],
+                progress,
+                label=f"切换到固定版本 {revision[:8]}",
+                parse_progress=True,
+            )
+
+    def _retry_git_clone(
+        self,
+        args: list[str],
+        staging_target: Path,
+        progress: ProgressCallback,
+        label: str,
+    ) -> None:
+        """执行 clone，网络类失败时按固定间隔自动重试。"""
+
+        attempts = len(GIT_CLONE_RETRY_DELAYS_SECONDS) + 1
+        last_error: ModelInstallError | None = None
+        for attempt in range(1, attempts + 1):
+            if staging_target.exists():
+                _remove_tree(staging_target)
+            if staging_target.exists():
+                raise ModelInstallError(
+                    f"{label}无法开始：上次失败留下的目录清理不掉: {staging_target}"
+                )
+            try:
+                self._run_git_command(args, progress, label=label, parse_progress=True)
+                return
+            except _GitCommandTimeoutError:
+                # 超时说明链路长时间无进展，重试只会再等一个超时周期，直接失败
+                raise
+            except ModelInstallError as exc:
+                last_error = exc
+                if attempt >= attempts:
+                    break
+                delay = GIT_CLONE_RETRY_DELAYS_SECONDS[attempt - 1]
+                progress(
+                    InstallProgress(
+                        "source",
+                        f"{label}失败（第 {attempt} 次），{delay} 秒后自动重试: {exc}",
+                    )
+                )
+                time.sleep(delay)
+        assert last_error is not None
+        raise last_error
+
+    def _report_git_progress_line(
+        self,
+        line: str,
+        progress: ProgressCallback,
+        label: str,
+        seen: dict[str, int],
+    ) -> None:
+        """把 git 的进度行转换成带百分比和速度的 InstallProgress。"""
+
+        match = _GIT_PROGRESS_PATTERN.match(line)
+        if match is None:
+            if line.startswith(("fatal:", "error:")):
+                progress(InstallProgress("source", f"{label}: {line}"))
+            return
+
+        phase = match.group("phase")
+        percent = int(match.group("percent"))
+        # git 会重复输出同一百分比（甚至同一秒多次），只上报变化后的值
+        if seen.get(phase) == percent:
+            return
+        seen[phase] = percent
+
+        message = f"{label} {percent}%"
+        current = match.group("current")
+        total = match.group("total")
+        if current and total:
+            message += f"（{current}/{total}）"
+        size = match.group("size")
+        if size:
+            message += f" {size}"
+        speed = match.group("speed")
+        if speed:
+            message += f" {speed}"
+
+        phase_range = _GIT_PROGRESS_PHASE_RANGES.get(phase)
+        if phase_range is None:
+            fraction = percent / 100
+        else:
+            start, end = phase_range
+            fraction = start + (end - start) * percent / 100
+        size_bytes = _parse_git_size(size)
+        speed_bytes = _parse_git_size(speed)
+        progress(
+            InstallProgress(
+                "source",
+                message,
+                fraction,
+                transferred_bytes=int(size_bytes) if size_bytes is not None else None,
+                bytes_per_second=round(speed_bytes, 1) if speed_bytes is not None else None,
+            )
+        )
+
+    def _run_git_command(
+        self,
+        args: list[str],
+        progress: ProgressCallback,
+        *,
+        label: str | None = None,
+        timeout: int = GIT_COMMAND_TIMEOUT_SECONDS,
+        parse_progress: bool = False,
+    ) -> None:
+        """执行一条 git 命令：带超时、进度解析和中文错误信息。"""
+
+        label = label or "git 命令"
+        env = _git_environment()
+        try:
+            process = subprocess.Popen(
+                args,
+                cwd=self.repo_root,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except OSError as exc:
+            raise ModelInstallError(f"无法执行 {label}: {args[0]}: {exc}") from exc
+
+        state_lock = threading.Lock()
+        state = {"finished": False, "timed_out": False}
+
+        def kill_process_tree() -> None:
+            with state_lock:
+                if state["finished"]:
+                    return
+                state["timed_out"] = True
+            self._terminate_process(process)
+
+        watchdog = threading.Timer(timeout, kill_process_tree)
+        watchdog.daemon = True
+        watchdog.start()
+        tail: list[str] = []
+        seen: dict[str, int] = {}
+        return_code: int | None = None
+        try:
+            assert process.stdout is not None
+            for raw in process.stdout:
+                line = raw.strip()
+                if not line:
+                    continue
+                tail.append(line)
+                if len(tail) > 10:
+                    del tail[0]
+                if parse_progress:
+                    self._report_git_progress_line(line, progress, label, seen)
+                elif line.startswith(("fatal:", "error:")):
+                    progress(InstallProgress("source", f"{label}: {line}"))
+            return_code = process.wait()
+        finally:
+            watchdog.cancel()
+            with state_lock:
+                state["finished"] = True
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.poll() is None:
+                self._terminate_process(process)
+
+        if state["timed_out"] and return_code != 0:
+            raise _GitCommandTimeoutError(
+                f"{label}超过 {timeout} 秒仍未完成，已终止；请检查网络后重试。"
+            )
+        if return_code != 0:
+            detail = "；".join(tail[-5:]) or "无输出"
+            hint = ""
+            if "git-lfs" in detail or "filter.lfs" in detail:
+                hint = (
+                    "（该仓库使用 Git LFS，但本地 Git 运行时不含 git-lfs；"
+                    "安装器已尝试关闭 LFS 过滤，若仍失败请更新本地模型服务版本后重试）"
+                )
+            raise ModelInstallError(f"{label}失败（退出码 {return_code}）: {detail}{hint}")
+
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen) -> None:
+        """结束 git 进程树；Windows 下 git-remote-https 是独立子进程。"""
+
+        if process.poll() is not None:
+            return
+        try:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    capture_output=True,
+                    check=False,
+                )
+                return
+            process.kill()
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
 
     def _init_submodules(self, target: Path, progress: ProgressCallback) -> None:
         if not (target / ".gitmodules").is_file():
             return
         progress(InstallProgress("source", "初始化官方子模块"))
-        self._run_command(
+        self._run_git_command(
             ["git", "-C", str(target), "submodule", "update", "--init", "--recursive"],
-            self.repo_root,
             progress,
+            label="初始化官方子模块",
         )
 
     def _git_revision(self, target: Path) -> str | None:
@@ -995,6 +1809,19 @@ class ModelInstaller:
 
     def _download_resource(self, resource: dict, progress: ProgressCallback) -> None:
         kind = resource["kind"]
+        # 镜像加速开启且资源声明了 ModelScope 等价仓库时，优先直连国内源。
+        # 换源失败不能拖垮整次安装：提示一条中文状态后继续走原有 HF 路径。
+        if kind in ("hf_snapshot_local", "hf_snapshot_cache") and self._modelscope_mapping(resource):
+            try:
+                self._download_modelscope_snapshot(resource, progress)
+                return
+            except Exception as exc:  # noqa: BLE001 - 任何换源失败都回退 HF
+                LOGGER.warning(
+                    "ModelScope 下载失败，回退 Hugging Face 源（%s）：%s",
+                    resource.get("repo_id"),
+                    exc,
+                )
+                progress(InstallProgress("weights", MODELSCOPE_FALLBACK_MESSAGE))
         if kind == "hf_snapshot_local":
             self._download_hf_snapshot_local(resource, progress)
         elif kind == "hf_snapshot_cache":
@@ -1009,6 +1836,224 @@ class ModelInstaller:
             self._download_url_zip_extract(resource, progress)
         else:
             raise ModelInstallError(f"安装清单包含未知资源类型: {kind}")
+
+    @staticmethod
+    def _format_bytes(count: int) -> str:
+        """把字节数格式化成便于展示的大小。"""
+
+        if count >= 1024**3:
+            return f"{count / 1024**3:.2f} GiB"
+        if count >= 1024**2:
+            return f"{count / 1024**2:.1f} MiB"
+        if count >= 1024:
+            return f"{count / 1024:.0f} KiB"
+        return f"{count} B"
+
+    def _download_progress_event(
+        self,
+        step: str,
+        label: str,
+        received: int,
+        total: int | None,
+        *,
+        bytes_per_second: float | None = None,
+        eta_seconds: float | None = None,
+    ) -> InstallProgress:
+        message = f"{label} {self._format_bytes(received)}"
+        fraction: float | None = None
+        if total:
+            fraction = min(1.0, max(0.0, received / total))
+            message += f" / {self._format_bytes(total)}（{fraction:.0%}）"
+        return InstallProgress(
+            step,
+            message,
+            fraction,
+            transferred_bytes=received,
+            total_bytes=total,
+            bytes_per_second=bytes_per_second,
+            eta_seconds=eta_seconds,
+        )
+
+    @staticmethod
+    def _response_content_length(response) -> int | None:
+        headers = getattr(response, "headers", None)
+        value = headers.get("Content-Length") if headers is not None else None
+        try:
+            return int(value) if value else None
+        except (TypeError, ValueError):
+            return None
+
+    def _download_file_to_path(
+        self,
+        url: str,
+        destination: Path,
+        progress: ProgressCallback,
+        *,
+        label: str,
+        step: str = "weights",
+        headers: dict[str, str] | None = None,
+        timeout: int = 120,
+    ) -> None:
+        """下载 URL 到本地文件，并按已接收字节数上报进度。"""
+
+        from urllib.request import Request, urlopen
+
+        request = Request(url, headers=headers or {})
+        received = 0
+        total: int | None = None
+        last_report = 0.0
+        meter = _TransferRateMeter()
+        with urlopen(request, timeout=timeout) as response, destination.open("wb") as output:
+            total = self._response_content_length(response)
+            while True:
+                chunk = response.read(1024 * 1024)
+                if not chunk:
+                    break
+                output.write(chunk)
+                received += len(chunk)
+                now = time.monotonic()
+                if now - last_report < 1.0 and (total is None or received < total):
+                    continue
+                last_report = now
+                speed, eta = meter.sample(received, total)
+                progress(
+                    self._download_progress_event(
+                        step, label, received, total, bytes_per_second=speed, eta_seconds=eta
+                    )
+                )
+        speed, eta = meter.sample(received, total)
+        progress(
+            self._download_progress_event(
+                step, label, received, total, bytes_per_second=speed, eta_seconds=eta
+            )
+        )
+
+    @staticmethod
+    def _directory_usage(directory: Path) -> tuple[int, int]:
+        """统计目录内容量（字节数、文件数），按 inode 去重硬链接/符号链接。"""
+
+        total = 0
+        files = 0
+        seen_inodes: set[tuple[int, int]] = set()
+        try:
+            for path in directory.rglob("*"):
+                try:
+                    if not path.is_file():
+                        continue
+                    info = path.stat()
+                except OSError:
+                    continue
+                inode = (getattr(info, "st_dev", 0), getattr(info, "st_ino", 0))
+                if inode != (0, 0):
+                    if inode in seen_inodes:
+                        continue
+                    seen_inodes.add(inode)
+                total += info.st_size
+                files += 1
+        except OSError:
+            pass
+        return total, files
+
+    @contextlib.contextmanager
+    def _directory_progress(
+        self,
+        progress: ProgressCallback,
+        *,
+        label: str,
+        step: str,
+        directory: Path,
+        interval: float = 2.0,
+        total_bytes: int | None = None,
+        baseline_bytes: int = 0,
+    ) -> Iterator[None]:
+        """后台轮询目录体积，为不暴露进度的 snapshot_download 提供粗略反馈。
+
+        total_bytes 已知时按字节占比写入 fraction（状态列可显示百分比），
+        未知时退回“已写入 X（N 个文件）”的旧口径。
+        baseline_bytes 用于共享缓存目录：只有基线之后的增量才算本次下载量。
+        """
+
+        baseline = max(0, int(baseline_bytes or 0))
+        stop = threading.Event()
+        last: list[tuple[int, int]] = [(-1, -1)]
+        meter = _TransferRateMeter()
+        last_speed: list[float | None] = [None]
+
+        def poll() -> None:
+            while not stop.wait(interval):
+                usage = self._directory_usage(directory)
+                if usage == last[0]:
+                    continue
+                last[0] = usage
+                size, files = usage
+                size = max(0, size - baseline)
+                speed, eta = meter.sample(size, total_bytes)
+                last_speed[0] = speed
+                progress(
+                    self._directory_progress_event(
+                        step=step,
+                        label=label,
+                        size=size,
+                        files=files,
+                        total_bytes=total_bytes,
+                        bytes_per_second=speed,
+                        eta_seconds=eta,
+                    )
+                )
+
+        thread = threading.Thread(target=poll, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=5)
+        size, files = self._directory_usage(directory)
+        size = max(0, size - baseline)
+        progress(
+            InstallProgress(
+                step,
+                f"{label}完成: {self._format_bytes(size)}（{files} 个文件）",
+                1.0 if total_bytes else None,
+                transferred_bytes=size,
+                total_bytes=total_bytes,
+                bytes_per_second=last_speed[0],
+                eta_seconds=0.0 if total_bytes else None,
+            )
+        )
+
+    def _directory_progress_event(
+        self,
+        *,
+        step: str,
+        label: str,
+        size: int,
+        files: int,
+        total_bytes: int | None = None,
+        bytes_per_second: float | None = None,
+        eta_seconds: float | None = None,
+    ) -> InstallProgress:
+        """构造目录体积进度事件；已知总量时同时给出 fraction。"""
+
+        if total_bytes and total_bytes > 0:
+            fraction = min(size / total_bytes, 0.99)
+            return InstallProgress(
+                step,
+                f"{label} 已写入 {self._format_bytes(size)}/{self._format_bytes(total_bytes)}"
+                f"（{fraction * 100:.0f}%）",
+                fraction,
+                transferred_bytes=size,
+                total_bytes=total_bytes,
+                bytes_per_second=bytes_per_second,
+                eta_seconds=eta_seconds,
+            )
+        return InstallProgress(
+            step,
+            f"{label} 已写入 {self._format_bytes(size)}（{files} 个文件）",
+            transferred_bytes=size,
+            bytes_per_second=bytes_per_second,
+            eta_seconds=eta_seconds,
+        )
 
     def _download_url_zip_extract(self, resource: dict, progress: ProgressCallback) -> None:
         target = self._safe_path(resource["target"])
@@ -1031,15 +2076,13 @@ class ModelInstaller:
             cache_path.unlink(missing_ok=True)
         if not cache_path.is_file() or cache_path.stat().st_size == 0:
             progress(InstallProgress("weights", f"下载官方压缩资源: {resource['url']}"))
-            from urllib.request import urlopen
-
             try:
-                with urlopen(resource["url"], timeout=120) as response, partial_path.open("wb") as output:
-                    while True:
-                        chunk = response.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        output.write(chunk)
+                self._download_file_to_path(
+                    resource["url"],
+                    partial_path,
+                    progress,
+                    label="下载官方压缩资源",
+                )
             except Exception as exc:
                 partial_path.unlink(missing_ok=True)
                 raise ModelInstallError(f"下载官方压缩资源失败: {resource['url']}: {exc}") from exc
@@ -1075,18 +2118,13 @@ class ModelInstaller:
         if not cache_path.is_file() or self._sha256(cache_path) != expected_sha256:
             partial_path = cache_path.with_name(f".{cache_path.name}.part")
             progress(InstallProgress("weights", "下载并校验 FFmpeg Windows shared runtime"))
-            from urllib.request import Request, urlopen
-
             try:
-                request = Request(
+                self._download_file_to_path(
                     resource["url"],
-                    headers={
-                        "Accept": "application/octet-stream",
-                        "X-GitHub-Api-Version": "2022-11-28",
-                    },
+                    partial_path,
+                    progress,
+                    label="下载 FFmpeg shared runtime",
                 )
-                with urlopen(request, timeout=120) as response, partial_path.open("wb") as output:
-                    shutil.copyfileobj(response, output)
             except Exception as exc:
                 partial_path.unlink(missing_ok=True)
                 raise ModelInstallError(f"下载 FFmpeg shared runtime 失败: {resource['url']}: {exc}") from exc
@@ -1106,11 +2144,11 @@ class ModelInstaller:
             if not all((bin_dir / filename).is_file() for filename in required_files) or not any(bin_dir.glob("avcodec-*.dll")):
                 raise ModelInstallError("FFmpeg shared runtime 缺少命令行程序或 avcodec DLL")
             if target.exists():
-                shutil.rmtree(target)
+                _remove_tree(target)
             bin_dir.replace(target)
             progress(InstallProgress("weights", f"FFmpeg shared runtime 已安装: {target}"))
         finally:
-            shutil.rmtree(staging_dir, ignore_errors=True)
+            _remove_tree(staging_dir)
 
     @staticmethod
     def _sha256(path: Path) -> str:
@@ -1134,11 +2172,46 @@ class ModelInstaller:
 
     def _hf_source_kwargs(self) -> dict[str, str]:
         kwargs: dict[str, str] = {}
-        if self._source_config.enabled and self._source_config.hf_endpoint:
+        if self._source_config.modelscope_enabled and self._source_config.hf_endpoint:
             kwargs["endpoint"] = self._source_config.hf_endpoint
         if self._hf_token:
             kwargs["token"] = self._hf_token
         return kwargs
+
+    def _hf_repo_total_bytes(self, resource: dict) -> int | None:
+        """查询仓库（按 allow_patterns 过滤后）的字节总量，供目录进度换算百分比。
+
+        查询失败（网络、权限、旧版 huggingface_hub）时返回 None，调用方退回
+        无百分比的口径，保证进度增强不会阻断安装。
+        """
+
+        try:
+            from huggingface_hub import HfApi
+        except ImportError:
+            return None
+
+        patterns = resource.get("allow_patterns")
+        try:
+            api = HfApi(**self._hf_source_kwargs())
+            entries = api.list_repo_tree(
+                repo_id=resource["repo_id"],
+                revision=resource.get("revision"),
+                recursive=True,
+            )
+            total = 0
+            for entry in entries or []:
+                size = getattr(entry, "size", None)
+                path = getattr(entry, "path", None)
+                if not isinstance(size, int) or size < 0:
+                    continue
+                if patterns and isinstance(path, str) and not any(
+                    fnmatch.fnmatch(path, pattern) for pattern in patterns
+                ):
+                    continue
+                total += size
+        except Exception:  # 网络、权限或旧版 huggingface_hub 都退回无百分比口径
+            return None
+        return total or None
 
     def _download_hf_snapshot_local(self, resource: dict, progress: ProgressCallback) -> None:
         _, snapshot_download = self._hf_module()
@@ -1152,7 +2225,14 @@ class ModelInstaller:
         if resource.get("revision"):
             kwargs["revision"] = resource["revision"]
         kwargs.update(self._hf_source_kwargs())
-        snapshot_download(**kwargs)
+        with self._directory_progress(
+            progress,
+            label=f"从 Hugging Face 下载 {resource['repo_id']}",
+            step="weights",
+            directory=target,
+            total_bytes=self._hf_repo_total_bytes(resource),
+        ):
+            snapshot_download(**kwargs)
 
     def _download_hf_snapshot_cache(self, resource: dict, progress: ProgressCallback) -> None:
         _, snapshot_download = self._hf_module()
@@ -1169,7 +2249,17 @@ class ModelInstaller:
             # 只取需要的文件，避免把整仓库（含训练权重）都拉下来
             kwargs["allow_patterns"] = list(resource["allow_patterns"])
         kwargs.update(self._hf_source_kwargs())
-        snapshot_download(**kwargs)
+        # 只统计当前仓库的缓存子树：cache_dir 可能被多个模型共享，
+        # 统计整个 cache_dir 会把别的模型已写入的体积算进来（R-31）
+        repo_cache_dir = cache_dir / f"models--{resource['repo_id'].replace('/', '--')}"
+        with self._directory_progress(
+            progress,
+            label=f"写入 Hugging Face 缓存 {resource['repo_id']}",
+            step="weights",
+            directory=repo_cache_dir,
+            total_bytes=self._hf_repo_total_bytes(resource),
+        ):
+            snapshot_download(**kwargs)
         self._write_hf_main_ref(cache_dir, resource["repo_id"], resource.get("revision"))
 
     @staticmethod
@@ -1187,18 +2277,409 @@ class ModelInstaller:
         refs_dir.mkdir(parents=True, exist_ok=True)
         (refs_dir / "main").write_text(revision, encoding="utf-8")
 
+    # ------------------------------------------------------------------
+    # ModelScope 直连下载
+    #
+    # 「镜像加速」开关打开且有等价 ModelScope 仓库时，权重直接从国内源下载
+    # （实测 9.6~10.5 MB/s），而不是走只有 0.084 MB/s 的 hf-mirror。
+    # 落盘布局必须与 huggingface_hub 完全一致，provider 运行期零改动即可命中。
+    # ------------------------------------------------------------------
+
+    def _modelscope_mapping(self, resource: Mapping) -> dict | None:
+        """返回可用的 ModelScope 映射；modelscope_enabled 关闭或无映射时返回 None。
+
+        modelscope_enabled 关闭代表用户要求直连官方源，此时必须完全保持原有 HF
+        行为，不能因为清单里带了 modelscope 字段就改源。
+        """
+
+        if not getattr(self._source_config, "modelscope_enabled", False):
+            return None
+        mapping = resource.get("modelscope")
+        if not isinstance(mapping, Mapping):
+            return None
+        repo_id = mapping.get("repo_id")
+        if not isinstance(repo_id, str) or not repo_id.strip():
+            return None
+        resolved = dict(mapping)
+        resolved["repo_id"] = repo_id.strip()
+        revision = mapping.get("revision")
+        resolved["revision"] = (
+            revision.strip() if isinstance(revision, str) and revision.strip() else "master"
+        )
+        return resolved
+
+    def _modelscope_base_url(self) -> str:
+        """返回 https://<domain>，容忍配置里缺少 scheme、带尾斜杠或空格。"""
+
+        domain = ""
+        if getattr(self._source_config, "modelscope_enabled", False):
+            domain = str(getattr(self._source_config, "modelscope_domain", "") or "").strip()
+        if not domain:
+            domain = str(os.environ.get("MODELSCOPE_DOMAIN") or "").strip()
+        if not domain:
+            domain = MODELSCOPE_DEFAULT_HOST
+        domain = domain.split("://", 1)[-1].strip().strip("/")
+        return f"https://{domain}" if domain else f"https://{MODELSCOPE_DEFAULT_HOST}"
+
+    def _modelscope_open(self, request, timeout: float = 60.0):
+        """发一个 ModelScope 请求；单独抽成方法便于测试替换网络层。"""
+
+        from urllib.request import urlopen
+
+        return urlopen(request, timeout=timeout)
+
+    @staticmethod
+    def _is_safe_repo_path(path: str) -> bool:
+        """仓库内路径必须是相对路径，且不能靠 .. 逃出受管目录。"""
+
+        if not path or path.startswith("/") or "\\" in path or ":" in path:
+            return False
+        return all(part not in {"", ".", ".."} for part in path.split("/"))
+
+    def _modelscope_repo_files(self, repo_id: str, revision: str) -> list[tuple[str, int]]:
+        """列出仓库里的 blob 文件（Path, Size），目录条目与非法路径直接跳过。"""
+
+        from urllib.parse import quote
+        from urllib.request import Request
+
+        url = (
+            f"{self._modelscope_base_url()}/api/v1/models/{quote(repo_id, safe='/')}"
+            f"/repo/files?Revision={quote(revision)}&Recursive=true"
+        )
+        request = Request(url, headers={"User-Agent": "BoboGenServer/1.0"})
+        with self._modelscope_open(request, timeout=60.0) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        data = payload.get("Data") if isinstance(payload, dict) else None
+        entries = data.get("Files") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            # 仓库不存在时接口返回的也是非预期结构，统一交给上层回退
+            raise ModelInstallError(f"ModelScope 文件列表格式异常: {repo_id}")
+        files: list[tuple[str, int]] = []
+        for entry in entries:
+            if not isinstance(entry, Mapping) or entry.get("Type") != "blob":
+                continue
+            path = entry.get("Path")
+            if not isinstance(path, str) or not self._is_safe_repo_path(path):
+                continue
+            try:
+                size = int(entry.get("Size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            files.append((path, max(0, size)))
+        if not files:
+            raise ModelInstallError(f"ModelScope 仓库没有可下载的文件: {repo_id}")
+        return files
+
+    def _modelscope_snapshot_root(self, resource: Mapping) -> Path:
+        """按原 kind 计算落盘根目录，与 HF 路径的磁盘布局保持一致。"""
+
+        if resource.get("kind") == "hf_snapshot_local":
+            return self._safe_path(resource["target"])
+        cache_dir = self._safe_path(resource["cache_dir"])
+        # 目录名用清单锁定的 HF revision（commit），与 refs/main、运行期
+        # snapshot 路径一致；没有锁 commit 时退回 main（此时不写 refs/main）
+        revision = str(resource.get("revision") or "main")
+        repo_dir = cache_dir / f"models--{str(resource['repo_id']).replace('/', '--')}"
+        return repo_dir / "snapshots" / revision
+
+    def _modelscope_progress_event(
+        self,
+        label: str,
+        received: int,
+        total: int | None,
+        *,
+        bytes_per_second: float | None = None,
+        eta_seconds: float | None = None,
+    ) -> InstallProgress:
+        """构造 ModelScope 阶段的中文进度事件（带百分比、速度与剩余时间）。"""
+
+        message = f"{label} 已写入 {self._format_bytes(received)}"
+        fraction: float | None = None
+        if total:
+            fraction = min(1.0, max(0.0, received / total))
+            message += f"/{self._format_bytes(total)}（{fraction:.0%}）"
+        return InstallProgress(
+            "weights",
+            message,
+            fraction,
+            transferred_bytes=received,
+            total_bytes=total,
+            bytes_per_second=bytes_per_second,
+            eta_seconds=eta_seconds,
+        )
+
+    @staticmethod
+    def _content_range_start(response) -> int | None:
+        """从响应的 Content-Range 头解析续传起点，没有该头时返回 None。
+
+        ModelScope 对 git 小文件按 Range 返回 200 + Content-Range，对 LFS
+        大文件返回 206，所以不能只看状态码判断服务器是否真的续传。
+        """
+
+        headers = getattr(response, "headers", None)
+        if headers is None:
+            return None
+        try:
+            value = headers.get("Content-Range")
+        except AttributeError:
+            return None
+        if not value:
+            return None
+        match = re.match(r"bytes\s+(\d+)-", str(value))
+        return int(match.group(1)) if match else None
+
+    def _download_modelscope_file(
+        self,
+        url: str,
+        part: Path,
+        size: int,
+        resume_from: int,
+        on_progress: Callable[[int], None],
+    ) -> int:
+        """下载单个文件到 .part，返回已落盘字节数（含续传前缀）。
+
+        已存在 .part 时用 Range 续传；服务器不支持 Range（返回 200 整文件）
+        时从头覆盖写。网络错误/断流/大小不符都重试，重试时重新按 .part 大小
+        续传，避免每次都从 0 开始。
+        """
+
+        from urllib.request import Request
+
+        written = resume_from
+        last_error: BaseException | None = None
+        for attempt in range(1, MODELSCOPE_DOWNLOAD_ATTEMPTS + 1):
+            try:
+                headers = {"User-Agent": "BoboGenServer/1.0"}
+                if written:
+                    headers["Range"] = f"bytes={written}-"
+                request = Request(url, headers=headers)
+                with self._modelscope_open(request, timeout=120.0) as response:
+                    status = getattr(response, "status", 200) or 200
+                    if written:
+                        # 真正的续传要求服务器从我们请求的偏移开始返回：
+                        # 206 + Content-Range（LFS）或 200 + Content-Range（git 小文件）
+                        start = self._content_range_start(response)
+                        resume_ok = start == written if start is not None else status == 206
+                    else:
+                        resume_ok = False
+                    if written and not resume_ok:
+                        # 服务器忽略了 Range（或起点不符），只能整文件重写
+                        written = 0
+                    mode = "ab" if written else "wb"
+                    with part.open(mode) as output:
+                        while True:
+                            chunk = response.read(MODELSCOPE_DOWNLOAD_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            output.write(chunk)
+                            written += len(chunk)
+                            on_progress(written)
+                if size and written != size:
+                    raise ModelInstallError(
+                        f"ModelScope 文件大小与清单不一致: {part.name}（{written}/{size}）"
+                    )
+                return written
+            except Exception as exc:  # noqa: BLE001 - 网络层异常种类多，统一重试
+                last_error = exc
+                written = part.stat().st_size if part.is_file() else 0
+                if attempt >= MODELSCOPE_DOWNLOAD_ATTEMPTS:
+                    break
+                time.sleep(MODELSCOPE_DOWNLOAD_RETRY_DELAY_SECONDS * attempt)
+        raise ModelInstallError(f"ModelScope 文件下载失败: {part.name}: {last_error}") from last_error
+
+    def _download_modelscope_snapshot(self, resource: Mapping, progress: ProgressCallback) -> None:
+        """按 HF 布局把 ModelScope 仓库落到受管目录。
+
+        原 kind=hf_snapshot_cache 时写 <cache_dir>/models--<owner>--<name>/
+        snapshots/<HF revision>/<path> 并补 refs/main；原 kind=hf_snapshot_local
+        时直接写 <target>/<path>。任何异常都抛给 _download_resource，由它提示
+        用户后回退原有 HF 路径。
+        """
+
+        from urllib.parse import quote
+
+        mapping = self._modelscope_mapping(resource)
+        if mapping is None:
+            raise ModelInstallError("资源没有配置 ModelScope 映射")
+        repo_id = mapping["repo_id"]
+        revision = mapping["revision"]
+        label = f"从 ModelScope 下载 {repo_id}"
+        progress(InstallProgress("weights", f"{label}（正在读取文件列表）"))
+        files = self._modelscope_repo_files(repo_id, revision)
+        patterns = [str(pattern) for pattern in (resource.get("allow_patterns") or [])]
+        if patterns:
+            # 与 HF 路径语义一致：allow_patterns 用 fnmatch 过滤仓库相对路径
+            files = [
+                (path, size)
+                for path, size in files
+                if any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
+            ]
+        if not files:
+            raise ModelInstallError(f"ModelScope 仓库没有匹配的文件: {repo_id}")
+        root = self._modelscope_snapshot_root(resource)
+        total_bytes = sum(size for _, size in files) or None
+        progress(self._modelscope_progress_event(label, 0, total_bytes))
+        meter = _TransferRateMeter()
+        state = {"done": 0, "current": 0}
+        last_report = 0.0
+
+        def report(force: bool = False) -> None:
+            nonlocal last_report
+            now = time.monotonic()
+            if not force and now - last_report < 1.0:
+                return
+            last_report = now
+            transferred = state["done"] + state["current"]
+            speed, eta = meter.sample(transferred, total_bytes)
+            progress(
+                self._modelscope_progress_event(
+                    label,
+                    transferred,
+                    total_bytes,
+                    bytes_per_second=speed,
+                    eta_seconds=eta,
+                )
+            )
+
+        def on_file_progress(written: int) -> None:
+            state["current"] = written
+            report()
+
+        for path, size in files:
+            destination = root.joinpath(*path.split("/"))
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if size and destination.is_file() and destination.stat().st_size == size:
+                # 已完成（上次中断前落盘/其它资源已下过），直接跳过
+                state["done"] += size
+                state["current"] = 0
+                report()
+                continue
+            # .part 保留在最终位置旁边：中断后重试或下次安装可直接续传，
+            # 也不会被 provider 当成权重文件读取
+            part = destination.with_name(destination.name + ".part")
+            resume_from = part.stat().st_size if part.is_file() else 0
+            if size and resume_from > size:
+                part.unlink()
+                resume_from = 0
+            if size and resume_from == size:
+                part.replace(destination)
+                state["done"] += size
+                state["current"] = 0
+                report()
+                continue
+            url = (
+                f"{self._modelscope_base_url()}/models/{quote(repo_id, safe='/')}"
+                f"/resolve/{quote(revision)}/{quote(path)}"
+            )
+            state["current"] = resume_from
+            written = self._download_modelscope_file(
+                url, part, size, resume_from, on_file_progress
+            )
+            part.replace(destination)
+            state["done"] += written
+            state["current"] = 0
+            report(True)
+        if resource.get("kind") == "hf_snapshot_cache":
+            # 与 HF 路径同样补 refs/main，否则运行期仍会联网解析默认分支
+            self._write_hf_main_ref(
+                self._safe_path(resource["cache_dir"]),
+                resource["repo_id"],
+                resource.get("revision"),
+            )
+        progress(
+            self._modelscope_progress_event(
+                label, state["done"], total_bytes, bytes_per_second=meter.sample(state["done"], total_bytes)[0]
+            )
+        )
+
+    def _hf_file_sizes(self, resource: dict, sources: list[str]) -> dict[str, int] | None:
+        """一次性查询待下载文件的真实字节数，供整体进度换算。
+
+        hf_hub_download 的 tqdm 只反映单个文件的进度，多文件权重下载时直接
+        用它会让 UI 把单文件进度误当成整体进度。 这里通过 get_paths_info 拿到
+        每个文件的真实大小；任一文件缺大小或查询失败时返回 None，调用方退回
+        逐文件进度，保证进度增强不会阻断安装。
+        """
+
+        try:
+            from huggingface_hub import HfApi
+        except ImportError:
+            return None
+        try:
+            api = HfApi(**self._hf_source_kwargs())
+            infos = api.get_paths_info(
+                repo_id=resource["repo_id"],
+                paths=list(sources),
+                revision=resource.get("revision"),
+            )
+        except Exception:  # 网络、权限或旧版 huggingface_hub 都退回逐文件进度
+            return None
+        sizes: dict[str, int] = {}
+        for info in infos or []:
+            path = getattr(info, "path", None)
+            size = getattr(info, "size", None)
+            if isinstance(path, str) and isinstance(size, int) and size >= 0:
+                sizes[path] = size
+        if any(source not in sizes for source in sources):
+            return None
+        return sizes
+
+    def _hf_files_progress_event(
+        self,
+        done_bytes: int,
+        total_bytes: int,
+        file_index: int,
+        file_count: int,
+        *,
+        bytes_per_second: float | None = None,
+        eta_seconds: float | None = None,
+    ) -> InstallProgress:
+        """构造多文件权重下载的整体进度事件（fraction 为整体字节占比）。"""
+
+        fraction = 0.0
+        if total_bytes > 0:
+            fraction = min(1.0, max(0.0, done_bytes / total_bytes))
+        return InstallProgress(
+            "weights",
+            f"下载权重 {fraction:.0%}（{self._format_bytes(done_bytes)}"
+            f" / {self._format_bytes(total_bytes)}，文件 {file_index}/{file_count}）",
+            fraction,
+            transferred_bytes=done_bytes,
+            total_bytes=total_bytes,
+            bytes_per_second=bytes_per_second,
+            eta_seconds=eta_seconds,
+        )
+
     def _download_hf_files(self, resource: dict, progress: ProgressCallback) -> None:
         hf_hub_download, _ = self._hf_module()
         cache_dir = self._safe_path("runtime/model-download-cache")
         cache_dir.mkdir(parents=True, exist_ok=True)
         files = resource["files"]
+        pending: list[tuple[int, dict]] = []
         for index, item in enumerate(files, start=1):
-            target = self._safe_path(item["target"])
             if is_resource_path_ready(self.repo_root, item["target"]):
-                progress(InstallProgress("weights", f"文件已存在，跳过 {index}/{len(files)}: {target.name}"))
+                progress(
+                    InstallProgress(
+                        "weights",
+                        f"文件已存在，跳过 {index}/{len(files)}: {Path(item['target']).name}",
+                    )
+                )
                 continue
+            pending.append((index, item))
+        if not pending:
+            return
+
+        sizes = self._hf_file_sizes(resource, [item["source"] for _, item in pending])
+        total_bytes = sum(sizes[item["source"]] for _, item in pending) if sizes else 0
+        if total_bytes <= 0:
+            # 拿不到文件大小时保持旧的逐文件进度，但文案仍带“文件 i/n”
+            sizes = None
+        completed_bytes = 0
+        meter = _TransferRateMeter()
+        for index, item in pending:
+            target = self._safe_path(item["target"])
             target.parent.mkdir(parents=True, exist_ok=True)
-            progress(InstallProgress("weights", f"下载文件 {index}/{len(files)}: {item['source']}"))
+            label = f"下载文件 {index}/{len(files)}: {item['source']}"
             download_kwargs = {
                 "repo_id": resource["repo_id"],
                 "filename": item["source"],
@@ -1207,10 +2688,175 @@ class ModelInstaller:
             if resource.get("revision"):
                 download_kwargs["revision"] = resource["revision"]
             download_kwargs.update(self._hf_source_kwargs())
+            if sizes is not None:
+                speed, eta = meter.sample(completed_bytes, total_bytes)
+                progress(
+                    self._hf_files_progress_event(
+                        completed_bytes,
+                        total_bytes,
+                        index,
+                        len(files),
+                        bytes_per_second=speed,
+                        eta_seconds=eta,
+                    )
+                )
+                download_kwargs.update(
+                    self._hf_tqdm_kwargs(
+                        hf_hub_download,
+                        progress,
+                        label,
+                        completed_bytes=completed_bytes,
+                        total_bytes=total_bytes,
+                        file_index=index,
+                        file_count=len(files),
+                        meter=meter,
+                    )
+                )
+            else:
+                progress(InstallProgress("weights", label))
+                download_kwargs.update(
+                    self._hf_tqdm_kwargs(hf_hub_download, progress, label, meter=meter)
+                )
             cached_path = Path(hf_hub_download(**download_kwargs))
             partial_path = target.with_name(f".{target.name}.part")
             shutil.copyfile(cached_path, partial_path)
             partial_path.replace(target)
+            if sizes is not None:
+                completed_bytes += sizes[item["source"]]
+        if sizes is not None:
+            # tqdm 收尾回调不一定触发，这里补一次 100% 事件
+            speed, _ = meter.sample(total_bytes, total_bytes)
+            progress(
+                self._hf_files_progress_event(
+                    total_bytes,
+                    total_bytes,
+                    pending[-1][0],
+                    len(files),
+                    bytes_per_second=speed,
+                    eta_seconds=0.0,
+                )
+            )
+
+    def _hf_tqdm_kwargs(
+        self,
+        hf_hub_download: Callable,
+        progress: ProgressCallback,
+        label: str,
+        *,
+        completed_bytes: int = 0,
+        total_bytes: int | None = None,
+        file_index: int | None = None,
+        file_count: int | None = None,
+        meter: _TransferRateMeter | None = None,
+    ) -> dict:
+        """给 hf_hub_download 注入字节级进度回调（旧版不支持时返回空字典）。
+
+        传入 total_bytes 时按“已完成文件字节 + 当前文件字节”换算整体 fraction，
+        避免多文件下载时把单文件进度误当成整体进度。
+        """
+
+        try:
+            from tqdm.auto import tqdm
+        except ImportError:
+            return {}
+        try:
+            parameters = inspect.signature(hf_hub_download).parameters
+        except (TypeError, ValueError):
+            return {}
+        if "tqdm_class" not in parameters:
+            return {}
+
+        installer = self
+        last_report = {"at": 0.0}
+
+        class InstallTqdm(tqdm):  # type: ignore[misc]
+            def update(self, n: int = 1) -> None:
+                super().update(n)
+                total = self.total
+                if not total:
+                    return
+                if total_bytes is not None and file_index is not None and file_count is not None:
+                    done = completed_bytes + min(int(self.n), int(total))
+                    speed, eta = meter.sample(done, total_bytes) if meter else (None, None)
+                    event = installer._hf_files_progress_event(
+                        done,
+                        total_bytes,
+                        file_index,
+                        file_count,
+                        bytes_per_second=speed,
+                        eta_seconds=eta,
+                    )
+                else:
+                    fraction = min(1.0, max(0.0, self.n / total))
+                    speed, eta = (
+                        meter.sample(int(self.n), int(total)) if meter else (None, None)
+                    )
+                    event = InstallProgress(
+                        "weights",
+                        f"{label} {fraction:.0%}"
+                        f"（{installer._format_bytes(int(self.n))}"
+                        f" / {installer._format_bytes(int(total))}）",
+                        fraction,
+                        transferred_bytes=int(self.n),
+                        total_bytes=int(total),
+                        bytes_per_second=speed,
+                        eta_seconds=eta,
+                    )
+                now = time.monotonic()
+                if event.fraction is not None and event.fraction < 1.0 and now - last_report["at"] < 2.0:
+                    return
+                last_report["at"] = now
+                progress(event)
+
+        return {"tqdm_class": InstallTqdm}
+
+    def _modelscope_repo_total_bytes(self, resource: dict) -> int | None:
+        """尽力查询 ModelScope 仓库总字节数，用于缓存写入进度估算（R-34）。
+
+        查询失败（离线、接口变更、旧版域名）时返回 None，调用方退回“只报已写入量”，
+        绝不阻断下载。
+        """
+
+        model_id = str(resource.get("model_id") or "").strip()
+        if not model_id:
+            return None
+        revision = str(resource.get("revision") or "master")
+        domain = ""
+        if self._source_config.modelscope_enabled and self._source_config.modelscope_domain:
+            domain = str(self._source_config.modelscope_domain).strip()
+        if not domain:
+            domain = str(os.environ.get("MODELSCOPE_DOMAIN") or "").strip()
+        if not domain:
+            domain = "www.modelscope.cn"
+        domain = domain.split("://", 1)[-1].strip("/")
+        if not domain:
+            return None
+        try:
+            from urllib.parse import quote
+            from urllib.request import urlopen
+
+            url = (
+                f"https://{domain}/api/v1/models/{model_id}/repo/files"
+                f"?Revision={quote(revision)}&Recursive=true"
+            )
+            with urlopen(url, timeout=15) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except Exception:  # 取不到总量只影响进度展示，不能阻断安装
+            LOGGER.debug("获取 ModelScope 仓库总字节失败: %s", model_id, exc_info=True)
+            return None
+        data = payload.get("Data") if isinstance(payload, dict) else None
+        entries = data.get("Files") if isinstance(data, dict) else None
+        total = 0
+        for entry in entries or []:
+            if not isinstance(entry, dict) or entry.get("Type") != "blob":
+                continue
+            try:
+                size = int(entry.get("Size") or 0)
+            except (TypeError, ValueError):
+                continue
+            if size > 0:
+                total += size
+        return total or None
 
     def _download_modelscope_cache(self, resource: dict, progress: ProgressCallback) -> None:
         try:
@@ -1222,26 +2868,37 @@ class ModelInstaller:
             ) from exc
         cache_dir = self._safe_path(resource["cache_dir"])
         cache_dir.mkdir(parents=True, exist_ok=True)
+        # 缓存目录被多个 ModelScope 仓库共享：只有基线之后的增量才算本次进度
+        baseline_bytes = self._directory_usage(cache_dir)[0]
+        total_bytes = self._modelscope_repo_total_bytes(resource)
         progress(InstallProgress("weights", f"写入 ModelScope 缓存 {resource['model_id']}"))
         kwargs = {
             "revision": resource.get("revision"),
             "cache_dir": str(cache_dir),
         }
-        if self._source_config.enabled and self._source_config.modelscope_domain:
-            # ModelScope's SDK reads MODELSCOPE_DOMAIN when resolving its
-            # endpoint; unlike huggingface_hub it does not expose an endpoint
-            # keyword in the supported versions.
-            previous_domain = os.environ.get("MODELSCOPE_DOMAIN")
-            os.environ["MODELSCOPE_DOMAIN"] = self._source_config.modelscope_domain
-            try:
+        with self._directory_progress(
+            progress,
+            label=f"写入 ModelScope 缓存 {resource['model_id']}",
+            step="weights",
+            directory=cache_dir,
+            total_bytes=total_bytes,
+            baseline_bytes=baseline_bytes,
+        ):
+            if self._source_config.modelscope_enabled and self._source_config.modelscope_domain:
+                # ModelScope's SDK reads MODELSCOPE_DOMAIN when resolving its
+                # endpoint; unlike huggingface_hub it does not expose an endpoint
+                # keyword in the supported versions.
+                previous_domain = os.environ.get("MODELSCOPE_DOMAIN")
+                os.environ["MODELSCOPE_DOMAIN"] = self._source_config.modelscope_domain
+                try:
+                    local_path = Path(snapshot_download(resource["model_id"], **kwargs))
+                finally:
+                    if previous_domain is None:
+                        os.environ.pop("MODELSCOPE_DOMAIN", None)
+                    else:
+                        os.environ["MODELSCOPE_DOMAIN"] = previous_domain
+            else:
                 local_path = Path(snapshot_download(resource["model_id"], **kwargs))
-            finally:
-                if previous_domain is None:
-                    os.environ.pop("MODELSCOPE_DOMAIN", None)
-                else:
-                    os.environ["MODELSCOPE_DOMAIN"] = previous_domain
-        else:
-            local_path = Path(snapshot_download(resource["model_id"], **kwargs))
         # 不同 ModelScope 版本的缓存布局不同（旧版 models/<owner>/<name>，
         # 新版 models/<owner>--<name>/snapshots/<revision>），因此直接校验
         # 下载返回的本地快照目录，避免把某个版本的布局写死在清单里
@@ -1299,6 +2956,10 @@ class ModelInstallManager:
         self._prefetch = prefetch
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock = threading.RLock()
+        # 安装作业串行执行：同一时间只跑一个，其余按 FIFO 排队（R-09）
+        self._condition = threading.Condition(self._lock)
+        self._queue: deque[tuple[str, str | None, asyncio.AbstractEventLoop | None]] = deque()
+        self._worker: threading.Thread | None = None
         self._jobs: dict[str, dict] = {}
         self._order: list[str] = []
         self._active_job_id: str | None = None
@@ -1325,15 +2986,17 @@ class ModelInstallManager:
         elif not isinstance(source_config, ModelSourceConfig):
             source_config = ModelInstaller._resolve_source_config(None, source_config)
 
+        # 镜像站点直连：安装器自身在 gateway 进程内用 huggingface_hub 下载权重。
+        # 只有在确实存在镜像端点时才处理；pip 镜像的直连名单在
+        # _install_dependencies 内单独注入到 pip 子进程环境，不改动这里的进程环境。
+        if source_config.has_mirror_endpoints:
+            apply_mirror_no_proxy(source_config.hf_endpoint, source_config.modelscope_domain)
+
         hf_token = None
         if self._huggingface_token_store is not None and requires_huggingface_token(model_id):
             hf_token = self._huggingface_token_store.get()
 
         with self._lock:
-            if self._active_job_id:
-                active = self._jobs[self._active_job_id]
-                raise ModelInstallBusyError(self._snapshot(active))
-
             job_id = f"model-{uuid.uuid4().hex[:12]}"
             now = _utc_now()
             job = {
@@ -1345,6 +3008,8 @@ class ModelInstallManager:
                 "state": "queued",
                 "step": "queued",
                 "message": "已排队，等待开始",
+                # 客户端按 progress.fraction 画进度条；None 表示该阶段无法估算
+                "progress": _progress_snapshot(None, "已排队，等待开始"),
                 "logs": [],
                 "created_at": now,
                 "started_at": None,
@@ -1353,13 +3018,55 @@ class ModelInstallManager:
             }
             self._jobs[job_id] = job
             self._order.append(job_id)
-            self._active_job_id = job_id
-            self._loop = main_loop
+            self._queue.append((job_id, hf_token, main_loop))
+            self._start_worker_locked()
+            # worker 空闲时阻塞在 Condition.wait() 上：入队后必须唤醒它，
+            # 否则第一个任务结束后新任务会一直卡在 queued（R-39）。
+            self._condition.notify()
             self._trim_jobs()
 
-        thread = threading.Thread(target=self._run_job, args=(job_id, hf_token), daemon=True)
-        thread.start()
         return self.get(job_id)  # type: ignore[return-value]
+
+    def _start_worker_locked(self) -> None:
+        """确保后台 worker 在运行（首次入队或线程异常退出后重启）。"""
+
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._worker = threading.Thread(
+            target=self._worker_loop,
+            name="model-install-worker",
+            daemon=True,
+        )
+        self._worker.start()
+
+    def _worker_loop(self) -> None:
+        """FIFO 串行消费安装作业：取出一个、跑完、再取下一个。"""
+
+        while True:
+            with self._condition:
+                while not self._queue:
+                    self._condition.wait()
+                job_id, hf_token, main_loop = self._queue.popleft()
+                self._active_job_id = job_id
+                self._loop = main_loop
+                # 出队即视为开始执行，避免快照里出现 queued 却查不到排队位次的空档
+                self._update(
+                    job_id,
+                    state="running",
+                    step="check",
+                    started_at=_utc_now(),
+                    message="开始处理模型资源",
+                    progress=_progress_snapshot(None, "开始处理模型资源"),
+                )
+            try:
+                self._run_job(job_id, hf_token)
+            except Exception:  # worker 不能因为单个作业异常退出
+                LOGGER.exception("模型资源任务队列消费失败: %s", job_id)
+            finally:
+                with self._condition:
+                    if self._active_job_id == job_id:
+                        self._active_job_id = None
+                    self._loop = None
 
     def get(self, job_id: str) -> dict | None:
         with self._lock:
@@ -1381,10 +3088,31 @@ class ModelInstallManager:
             return self._snapshot(job)
 
     def _run_job(self, job_id: str, hf_token: str | None = None) -> None:
-        self._update(job_id, state="running", step="check", started_at=_utc_now(), message="开始处理模型资源")
+        self._update(
+            job_id,
+            state="running",
+            step="check",
+            started_at=_utc_now(),
+            message="开始处理模型资源",
+            progress=_progress_snapshot(None, "开始处理模型资源"),
+        )
 
         def progress(event: InstallProgress) -> None:
-            self._update(job_id, state="running", step=event.step, message=event.message, append_log=True)
+            self._update(
+                job_id,
+                state="running",
+                step=event.step,
+                message=event.message,
+                progress=_progress_snapshot(
+                    event.fraction,
+                    event.message,
+                    transferred_bytes=event.transferred_bytes,
+                    total_bytes=event.total_bytes,
+                    bytes_per_second=event.bytes_per_second,
+                    eta_seconds=event.eta_seconds,
+                ),
+                append_log=True,
+            )
 
         try:
             with self._lock:
@@ -1405,12 +3133,16 @@ class ModelInstallManager:
                 self._prefetch_official_weights(job_id, model)
         except Exception as exc:  # keep the concrete error visible to the UI
             LOGGER.exception("模型资源任务失败: %s", job_id)
+            # 有些异常（例如 httpx.ReadTimeout）的字符串表示是空串；直接透传会让
+            # 任务消息和 error 都变成空，用户完全看不到失败原因，必须兜底成可读文案。
+            failure_message = str(exc) or f"任务失败（{type(exc).__name__}）"
             self._update(
                 job_id,
                 state="failed",
                 step="failed",
-                message=str(exc),
-                error=str(exc),
+                message=failure_message,
+                error=failure_message,
+                progress=_progress_snapshot(None, failure_message),
                 finished_at=_utc_now(),
                 append_log=True,
             )
@@ -1420,6 +3152,7 @@ class ModelInstallManager:
                 state="succeeded",
                 step="done",
                 message="模型资源已准备完成",
+                progress=_progress_snapshot(1.0, "模型资源已准备完成"),
                 finished_at=_utc_now(),
                 append_log=True,
             )
@@ -1429,24 +3162,95 @@ class ModelInstallManager:
                     self._active_job_id = None
                 self._loop = None
 
+    def _prefetch_weight_usage(self, model: dict) -> tuple[Path, int]:
+        """返回权重预取期间用于估算写入量的目录与基线字节数。
+
+        upstream_managed 模型的权重由官方运行时下载到 provider 自己的缓存目录，
+        安装器拿不到下载回调；这里按模型工作目录（runtime.cwd）的父目录估算写入量，
+        例如 models/f5-tts/repo -> models/f5-tts、models/qwen3-asr/repo -> models/qwen3-asr。
+        拿不到可写目录时退回 models/ 根目录，只用于展示“已写入多少”，不参与校验。
+        """
+
+        repo_root = self._installer.repo_root
+        watch_dir = repo_root / "models"
+        runtime = model.get("runtime") or {}
+        cwd = runtime.get("cwd")
+        if cwd:
+            try:
+                candidate = (repo_root / str(Path(cwd).parent)).resolve()
+                candidate.relative_to(repo_root)
+                watch_dir = candidate
+            except (ValueError, OSError):
+                pass
+        baseline = ModelInstaller._directory_usage(watch_dir)[0] if watch_dir.exists() else 0
+        return watch_dir, baseline
+
     def _prefetch_official_weights(self, job_id: str, model: dict) -> None:
         """对 upstream_managed 模型，安装完成后立即预取官方权重。
 
         权重由官方运行时在首次加载时下载；这里在安装任务内主动触发一次
         warmup，让“下载”真的把权重拉下来，并让任务状态如实反映耗时。
+        预取期间按模型缓存目录的写入量持续更新任务消息（官方运行时没有进度回调，
+        但用户至少能看到“已写入多少”而不是一条固定文案）。
         只有 warmup 成功后才写入权重标记；失败则不写，状态回落为未安装。
         """
         if self._prefetch is None or self._loop is None:
             raise ModelInstallError("缺少权重预取环境，无法确认模型权重是否可用")
+        initial_message = "正在预取官方权重，首次会下载并加载…"
         self._update(
             job_id,
             state="running",
             step="weights",
-            message="正在预取官方权重，首次会下载并加载…",
+            message=initial_message,
+            progress=_progress_snapshot(None, initial_message),
             append_log=True,
         )
+        watch_dir, baseline = self._prefetch_weight_usage(model)
         future = asyncio.run_coroutine_threadsafe(self._prefetch(model["id"]), self._loop)
+        last_message = initial_message
+        meter = _TransferRateMeter()
+        written = 0
+        # 官方运行时下载权重期间没有进度回调，只能靠缓存目录体积判断是否还在推进。
+        # 跨境链路常见“连接还在但体积完全不涨”，必须判失败；否则任务一直挂着，
+        # 用户既看不到进度也等不到结果。
+        last_growth_at = time.monotonic()
+        while not future.done():
+            time.sleep(2.0)
+            previous = written
+            if watch_dir.exists():
+                written = max(0, ModelInstaller._directory_usage(watch_dir)[0] - baseline)
+            if written > previous:
+                last_growth_at = time.monotonic()
+            elif time.monotonic() - last_growth_at >= PREFETCH_STALL_TIMEOUT_SECONDS:
+                future.cancel()
+                raise ModelInstallError(
+                    "预取官方权重停滞超过 "
+                    f"{int(PREFETCH_STALL_TIMEOUT_SECONDS // 60)} 分钟"
+                    f"（已写入 {ModelInstaller._format_bytes(written)}）。"
+                    "请检查网络后重试，已下载的部分会续传。"
+                )
+            if written <= 0:
+                continue
+            message = f"正在预取官方权重 已写入 {ModelInstaller._format_bytes(written)}（下载中）"
+            if message == last_message:
+                continue
+            last_message = message
+            speed, _ = meter.sample(written)
+            self._update(
+                job_id,
+                message=message,
+                progress=_progress_snapshot(
+                    None, message, transferred_bytes=written, bytes_per_second=speed
+                ),
+            )
         future.result()
+        done_message = "官方权重预取完成"
+        self._update(
+            job_id,
+            message=done_message,
+            progress=_progress_snapshot(None, done_message, transferred_bytes=written),
+            append_log=True,
+        )
         self._installer.write_weights_marker(model["id"])
 
     def _update(self, job_id: str, append_log: bool = False, **values) -> None:
@@ -1466,10 +3270,28 @@ class ModelInstallManager:
             handle.write(line + "\n")
 
     def _trim_jobs(self) -> None:
+        protected = {entry[0] for entry in self._queue}
+        if self._active_job_id:
+            protected.add(self._active_job_id)
         while len(self._order) > 20:
-            old_id = self._order.pop(0)
-            self._jobs.pop(old_id, None)
+            for index, old_id in enumerate(self._order):
+                if old_id not in protected:
+                    self._order.pop(index)
+                    self._jobs.pop(old_id, None)
+                    break
+            else:  # 超出上限的全是排队/执行中的作业，保留不裁
+                break
 
-    @staticmethod
-    def _snapshot(job: dict) -> dict:
-        return json.loads(json.dumps(job, ensure_ascii=False))
+    def _snapshot(self, job: dict) -> dict:
+        snapshot = json.loads(json.dumps(job, ensure_ascii=False))
+        # 排队中的作业给出 1-based 位次（1 = 下一个执行）；执行中/终态为 None（R-09）
+        snapshot["queue_position"] = (
+            self._queue_position(job["id"]) if job.get("state") == "queued" else None
+        )
+        return snapshot
+
+    def _queue_position(self, job_id: str) -> int | None:
+        for index, entry in enumerate(self._queue):
+            if entry[0] == job_id:
+                return index + 1
+        return None

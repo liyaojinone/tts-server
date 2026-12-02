@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+from threading import Lock
 from typing import Optional
 
 from bobogen_protocol.models import CloneResponse, CloneStatusResponse, HealthResponse, Voice, VoicesResponse
@@ -140,6 +141,7 @@ class GPTSoVITSHandler:
     def __init__(self, test_mode: bool = False):
         self.test_mode = test_mode
         self.pipeline = None
+        self._initialization_lock = Lock()
         self.ready = False
         self.last_error = None
         self.model_id = get_model_id()
@@ -190,7 +192,8 @@ class GPTSoVITSHandler:
             self.last_error = str(exc)
             raise
 
-    async def warmup(self):
+    def warmup(self):
+        """同步加载权重；由 HTTP 层放到线程池执行，避免阻塞 /v1/health。"""
         if self.test_mode:
             return {"status": "ok", "mode": "test"}
         self._ensure_pipeline()
@@ -206,53 +209,55 @@ class GPTSoVITSHandler:
     def _ensure_pipeline(self):
         if self.test_mode:
             return None
-        if self.pipeline is None:
-            self._validate_required_paths()
-            for path in [self.repo_dir, self.repo_dir / "GPT_SoVITS"]:
-                if str(path) not in sys.path:
-                    sys.path.insert(0, str(path))
-            original_cwd = os.getcwd()
-            os.chdir(str(self.repo_dir))
-            try:
-                _configure_ffmpeg_runtime()
-                # The upstream TTS module imports ``sv.py`` during module loading.
-                # ``sv.py`` resolves ``GPT_SoVITS/eres2net`` relative to the current
-                # working directory, so this must happen before either upstream
-                # module is imported rather than only around pipeline construction.
-                from GPT_SoVITS.TTS_infer_pack.TTS import TTS, TTS_Config
-                import sv as speaker_encoder_module
+        with self._initialization_lock:
+            if self.pipeline is None:
+                self._validate_required_paths()
+                for path in [self.repo_dir, self.repo_dir / "GPT_SoVITS"]:
+                    if str(path) not in sys.path:
+                        sys.path.insert(0, str(path))
+                original_cwd = os.getcwd()
+                os.chdir(str(self.repo_dir))
+                try:
+                    _configure_ffmpeg_runtime()
+                    # The upstream TTS module imports ``sv.py`` during module loading.
+                    # ``sv.py`` resolves ``GPT_SoVITS/eres2net`` relative to the current
+                    # working directory, so this must happen before either upstream
+                    # module is imported rather than only around pipeline construction.
+                    from GPT_SoVITS.TTS_infer_pack.TTS import TTS, TTS_Config
+                    import sv as speaker_encoder_module
 
-                speaker_encoder_module.sv_path = str(self.sv_weights_path)
+                    speaker_encoder_module.sv_path = str(self.sv_weights_path)
 
-                tts_config = TTS_Config(
-                    {
-                        "custom": {
-                            "device": os.environ.get("GPTSOVITS_DEVICE", "cuda"),
-                            "is_half": os.environ.get("GPTSOVITS_IS_HALF", "true").strip().lower()
-                            in {"1", "true", "yes", "on"},
-                            "version": self.upstream_version,
-                            "t2s_weights_path": str(self.gpt_weights_path),
-                            "vits_weights_path": str(self.sovits_weights_path),
-                            "bert_base_path": str(self.bert_base_path),
-                            "cnhuhbert_base_path": str(self.cnhuhbert_base_path),
+                    tts_config = TTS_Config(
+                        {
+                            "custom": {
+                                "device": os.environ.get("GPTSOVITS_DEVICE", "cuda"),
+                                "is_half": os.environ.get("GPTSOVITS_IS_HALF", "true").strip().lower()
+                                in {"1", "true", "yes", "on"},
+                                "version": self.upstream_version,
+                                "t2s_weights_path": str(self.gpt_weights_path),
+                                "vits_weights_path": str(self.sovits_weights_path),
+                                "bert_base_path": str(self.bert_base_path),
+                                "cnhuhbert_base_path": str(self.cnhuhbert_base_path),
+                            }
                         }
-                    }
-                )
-                self.runtime_config_path.parent.mkdir(parents=True, exist_ok=True)
-                tts_config.configs_path = str(self.runtime_config_path)
-            finally:
-                os.chdir(original_cwd)
-            original_cwd = os.getcwd()
-            os.chdir(str(self.repo_dir))
-            try:
-                self.pipeline = TTS(tts_config)
-            finally:
-                os.chdir(original_cwd)
+                    )
+                    self.runtime_config_path.parent.mkdir(parents=True, exist_ok=True)
+                    tts_config.configs_path = str(self.runtime_config_path)
+                finally:
+                    os.chdir(original_cwd)
+                original_cwd = os.getcwd()
+                os.chdir(str(self.repo_dir))
+                try:
+                    self.pipeline = TTS(tts_config)
+                finally:
+                    os.chdir(original_cwd)
         return self.pipeline
 
     async def health(self):
         payload = HealthResponse(status="ok", model="GPT-SoVITS", version=self.model_id).model_dump()
-        payload["ready"] = self.ready
+        # ready 表示权重是否已加载（懒加载模型启动时进程健康但不可直接服务）
+        payload["ready"] = self.pipeline is not None or self.test_mode
         if self.last_error:
             payload["last_error"] = self.last_error
         return payload

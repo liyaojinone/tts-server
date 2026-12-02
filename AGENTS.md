@@ -4,6 +4,10 @@
 本仓库是一个面向本地和云端生成模型的 BoboGen 服务集合。`bobogen-protocol/` 定义共享协议模型与测试；`bobogen-service-kit/` 提供通用 FastAPI 服务装配能力；`bobogen-gateway/` 暴露统一网关，并从 `configs/providers/` 读取提供者配置；`services/` 下包含 TTS、音效和后续多模态生成模型的协议适配服务。设计与实现文档放在 `docs/`，优先补充到对应专题文件。
 
 ## 构建、测试与本地开发
+
+Gateway、模型适配器、安装器和启动脚本以本仓库的 `dev` 为日常维护入口。客户端下载的 `BoboVoxClient/.data/services/BoboGenServer/` 是本地运行副本。若曾在副本中临时调试，更新副本前按同源提交核对差异，在本仓库迁入有效改动并测试。保留模型权重、缓存、令牌和本机设置在各自的运行目录。
+
+第三方模型源码位于 `models/<模型>/repo/`，由安装清单锁定版本。本产品逻辑放在 `services/` 或 Gateway 适配器中。确需变更上游实现时，通过可复现的版本或补丁在本仓库管理。
 各子模块均为独立 Python 包，建议在对应目录执行命令。
 
 ```bash

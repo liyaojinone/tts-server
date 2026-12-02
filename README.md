@@ -14,6 +14,8 @@
 
 面向本地和云端模型的统一生成服务。BoboGen 在 TTS、音效、音乐等模型外面包一层稳定 HTTP API，通过 Gateway 统一代理，便于客户端按同一协议接入新模型。
 
+F5-TTS 已下线。Gateway 会忽略升级目录中遗留的 F5-TTS 提供方配置，模型管理页也不再提供安装入口。下文涉及 F5-TTS 的目录和调用示例属于历史资料。
+
 ## 客户端与模型服务的版本关系
 
 `BoboGenServer` 是客户端之外的独立本地模型服务。客户端首次安装时通过自己的
@@ -43,7 +45,6 @@ services/                各模型的协议适配服务
 flowchart LR
     A[HTTP Client] --> B[Gateway :8090]
     B --> C[CosyVoice :5101]
-    B --> D[F5-TTS :5102]
     B --> E[GPT-SoVITS :5103]
     B --> F[IndexTTS2 :5104]
     B --> G[VoxCPM2 :5105]
@@ -55,7 +56,6 @@ flowchart LR
 | Provider | 默认端口 | 特点 |
 |----------|----------|------|
 | CosyVoice | 5101 | SFT 预设音色 + zero-shot clone |
-| F5-TTS | 5102 | 参考音频驱动 |
 | GPT-SoVITS | 5103 | 参考音频驱动，支持 clone |
 | IndexTTS2 | 5104 | 参考音频驱动，支持 emotion control |
 | VoxCPM2 | 5105 | 文本指令驱动，无需参考音频即可合成 |

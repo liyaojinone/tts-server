@@ -1,6 +1,41 @@
 from fastapi.testclient import TestClient
 
 
+def test_warmup_and_inference_share_one_initialization(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from time import sleep
+    from types import SimpleNamespace
+    import sys
+
+    from app.handler import F5TTSHandler
+
+    monkeypatch.setenv("F5TTS_PROFILE_DIR", str(tmp_path))
+    runtime = object()
+    calls = []
+    ready = Barrier(2)
+
+    def create_runtime(**kwargs):
+        calls.append(kwargs)
+        sleep(0.05)
+        return runtime
+
+    monkeypatch.setitem(sys.modules, "f5_tts.api", SimpleNamespace(F5TTS=create_runtime))
+    handler = F5TTSHandler()
+
+    def initialize(operation):
+        ready.wait(timeout=2)
+        return operation()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        warmup = pool.submit(initialize, handler.warmup)
+        inference = pool.submit(initialize, handler._ensure_tts)
+        warmup.result(timeout=2)
+        assert inference.result(timeout=2) is runtime
+
+    assert len(calls) == 1
+
+
 def test_f5tts_app_exposes_protocol_routes():
     from app.main import create_app
 

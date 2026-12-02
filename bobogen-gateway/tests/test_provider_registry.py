@@ -7,7 +7,7 @@ def test_registry_returns_correct_adapter_for_provider_type():
     registry = ProviderRegistry.from_directory()
 
     assert registry.get_adapter("cosyvoice2").provider_type == "cosyvoice"
-    assert registry.get_adapter("f5_tts").provider_type == "f5-tts"
+    assert all(provider.provider_id != "f5_tts" for provider in registry.list_providers())
     assert registry.get_adapter("gpt_sovits_v2pro").provider_type == "gptsovits"
     assert registry.get_adapter("index_tts_2").provider_type == "indextts"
     assert registry.get_adapter("stable_audio_3_small_sfx").provider_type == "stableaudio3"

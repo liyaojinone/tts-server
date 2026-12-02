@@ -179,7 +179,7 @@ def test_tiger_dnr_adapter_opens_upstream_before_return_and_closes_stream(
     asyncio.run(scenario())
 
 
-def test_tiger_dnr_service_entrypoints_use_local_model_and_venv():
+def test_tiger_dnr_service_entrypoints_use_local_model_and_managed_python():
     repo_root = Path(__file__).resolve().parents[2]
     service_root = repo_root / "services" / "tiger-dnr-service"
 
@@ -195,7 +195,9 @@ def test_tiger_dnr_service_entrypoints_use_local_model_and_venv():
 
     assert r"models\tiger\repo" in powershell
     assert r"models\tiger\TIGER-DnR" in powershell
-    assert r".venv\Scripts\python.exe" in powershell
+    assert r"runtime\python\cp311\python.exe" in powershell
+    assert r"runtime\portable_python_launcher.py" in powershell
+    assert r".venv\Lib\site-packages" in powershell
     assert "NUMBA_CACHE_DIR" in powershell
     assert "TIGER_DNR_HF_REVISION" in powershell
     assert "models/tiger/repo" in shell

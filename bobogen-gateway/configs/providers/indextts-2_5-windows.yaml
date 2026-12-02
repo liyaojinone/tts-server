@@ -1,0 +1,41 @@
+provider_id: index_tts_2_5
+model_id: index_tts_2_5
+provider_type: indextts
+display_name: IndexTTS 2.5
+enabled: true
+runtime:
+  root_dir: ${BOBOGEN_ROOT}\services\index-tts-2_5-service
+  cwd: ${BOBOGEN_ROOT}\services\index-tts-2_5-service
+  command:
+    - powershell
+    - -File
+    - ${BOBOGEN_ROOT}\services\index-tts-2_5-service\start.ps1
+  env:
+    PYTHONPATH: ${BOBOGEN_ROOT}\services\index-tts-2_5-service;${BOBOGEN_ROOT}\bobogen-protocol\src;${BOBOGEN_ROOT}\bobogen-service-kit\src;${BOBOGEN_ROOT}\models\index-tts-2_5\repo
+    INDEXTTS_25_REPO_DIR: ${BOBOGEN_ROOT}\models\index-tts-2_5\repo
+    INDEXTTS_25_MODEL_DIR: ${BOBOGEN_ROOT}\models\index-tts-2_5\checkpoints
+    INDEXTTS_25_PROFILE_DIR: ${BOBOGEN_ROOT}\services\index-tts-2_5-service\data\profiles
+    INDEXTTS_25_OUTPUT_DIR: ${BOBOGEN_ROOT}\models\index-tts-2_5\outputs
+    INDEXTTS_25_PORT: "5115"
+    INDEXTTS_USE_BF16: "true"
+    INDEXTTS_USE_QWEN_EMO: "false"
+    PYTORCH_CUDA_ALLOC_CONF: "garbage_collection_threshold:0.85,max_split_size_mb:128"
+    INDEXTTS_USE_CUDA_KERNEL: "false"
+    INDEXTTS_USE_DEEPSPEED: "false"
+    INDEXTTS_USE_ACCEL: "false"
+    INDEXTTS_USE_TORCH_COMPILE: "false"
+    INDEXTTS_PRELOAD_ON_STARTUP: "false"
+  startup_timeout_ms: 180000
+  request_timeout_ms: 600000
+  idle_shutdown_seconds: 0
+network:
+  host: 127.0.0.1
+  port: 5115
+  base_url: http://127.0.0.1:5115
+  healthcheck_path: /v1/health
+capabilities:
+  voices: true
+  synthesize: true
+  clone: true
+  stream: false
+voices: []

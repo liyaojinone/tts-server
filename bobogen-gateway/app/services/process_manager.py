@@ -14,9 +14,34 @@ from app.core.exceptions import (
 )
 from app.core.state import ProviderRuntimeState
 from app.services.model_source import ModelSourceConfigStore
+from app.services.proxy_env import add_no_proxy_hosts, mirror_hostnames
 from app.services.huggingface_token import HuggingFaceTokenStore, requires_huggingface_token
 
 LOG_DIR = Path("logs")
+
+
+def _sanitize_no_proxy(value: str) -> str:
+    """移除 NO_PROXY 中 httpx 无法解析的 IPv6 字面量条目。
+
+    部分代理软件（Clash、v2ray 等）会把 [::1] 写进 NO_PROXY。
+    httpx 0.28 构造客户端时会用 URLPattern 解析每个条目，把 [::1]
+    当成“主机:端口”，抛 InvalidURL（Invalid port: ':1]'）。
+    上游 SDK（例如 huggingface_hub）在 Provider 进程内创建 httpx 客户端
+    时同样读这个变量，于是 warmup/权重下载直接失败（R-40）。
+    """
+
+    entries = [item.strip() for item in value.split(",")]
+    kept = [item for item in entries if item and "[" not in item and "]" not in item]
+    return ",".join(kept)
+
+
+def _sanitize_proxy_environment(env: dict[str, str]) -> None:
+    """清洗传给 Provider 子进程的代理环境变量（原地修改）。"""
+
+    for key in ("NO_PROXY", "no_proxy"):
+        value = env.get(key)
+        if value:
+            env[key] = _sanitize_no_proxy(value)
 
 
 class ProcessManager:
@@ -62,7 +87,14 @@ class ProcessManager:
         return state
 
     async def list_states_refreshed(self) -> list[ProviderRuntimeState]:
-        return [await self.refresh_state(provider_id) for provider_id in self.providers]
+        # 并发探活：未运行 Provider 的 TCP 连接在部分 Windows 环境会被防火墙拖到约 2s 才失败，
+        # 串行遍历 13 个 Provider 会让 /v1/providers/status 卡住 25s+（客户端停止服务因此假死）。
+        provider_ids = list(self.providers)
+        await asyncio.gather(
+            *(self.refresh_state(provider_id) for provider_id in provider_ids),
+            return_exceptions=True,
+        )
+        return [self.get_state(provider_id) for provider_id in provider_ids]
 
     async def ensure_started(self, provider_id: str) -> ProviderRuntimeState:
         provider = self.providers.get(provider_id)
@@ -253,10 +285,16 @@ class ProcessManager:
 
     async def _launch_process(self, provider) -> int:
         env = os.environ.copy()
+        _sanitize_proxy_environment(env)
         env.update(provider.runtime.env)
         if self.source_config_store is not None:
             model_id = provider.model_id or provider.provider_id
             env.update(self.source_config_store.get().env_for(model_id))
+        # 镜像域名必须直连：Provider 内的 huggingface_hub/requests 读 NO_PROXY
+        add_no_proxy_hosts(
+            env,
+            mirror_hostnames(env.get("HF_ENDPOINT"), env.get("MODELSCOPE_DOMAIN")),
+        )
         model_id = provider.model_id or provider.provider_id
         if self.huggingface_token_store is not None and requires_huggingface_token(model_id):
             token = self.huggingface_token_store.get()

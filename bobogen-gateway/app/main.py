@@ -16,6 +16,12 @@ from app.services.model_installer import ModelInstallManager
 from app.services.huggingface_token import HuggingFaceTokenStore
 from app.services.model_source import ModelSourceConfigStore
 from app.services.provider_registry import ProviderRegistry
+from app.services.provider_http import warmup_provider
+from app.services.proxy_env import apply_mirror_no_proxy
+
+# 权重预取只等 provider 自己把权重下载完：跨境链路慢时一小时以上是常态，
+# 因此读超时不做上限（由安装器的停滞检测兜底），只限制连接/写入阶段。
+PREFETCH_WARMUP_TIMEOUT = httpx.Timeout(connect=30.0, read=None, write=60.0, pool=60.0)
 
 try:
     from app.routers.mcp import init as init_mcp, mcp as mcp_server
@@ -44,6 +50,14 @@ def create_app() -> FastAPI:
     )
     registry = ProviderRegistry.from_directory()
     source_config_store = ModelSourceConfigStore(REPO_ROOT / "runtime" / "model-source-config.json")
+    # 镜像站点必须直连：经代理访问 hf-mirror 会被 308 跳回官方，Provider 内下载必失败。
+    # 只有确实存在镜像端点（modelscope_enabled 打开）时才处理；只开 pip 镜像时无需干预。
+    initial_source_config = source_config_store.get()
+    if initial_source_config.has_mirror_endpoints:
+        apply_mirror_no_proxy(
+            initial_source_config.hf_endpoint,
+            initial_source_config.modelscope_domain,
+        )
     huggingface_token_store = HuggingFaceTokenStore(
         REPO_ROOT / "runtime" / "secrets" / "huggingface-token.bin"
     )
@@ -62,15 +76,25 @@ def create_app() -> FastAPI:
         provider = registry.get_provider_by_model(model_id)
         await manager.ensure_started(provider.provider_id)
         base_url = provider.network.base_url.rstrip("/")
-        async with httpx.AsyncClient(timeout=1800.0) as client:
-            response = await client.post(f"{base_url}/v1/warmup")
-            if response.status_code == 404:
-                # 引擎未实现 warmup，权重仍会在首次实际使用时由官方机制加载。
-                return
-            if response.status_code >= 400:
-                raise RuntimeError(
-                    f"权重预取失败: HTTP {response.status_code} {response.text[:200]}"
-                )
+        # 本机 Provider 通信不读代理环境（NO_PROXY 里的 [::1] 会让 httpx 抛 InvalidURL，R-40）
+        # 不用固定总超时：权重下载可能持续数小时，改由安装器按“体积是否还在增长”判停滞。
+        try:
+            response = await warmup_provider(base_url, timeout=PREFETCH_WARMUP_TIMEOUT)
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(
+                "权重预取失败：等待本机模型服务下载权重超时。请检查网络后重试，已下载的部分会续传。"
+            ) from exc
+        except httpx.TransportError as exc:
+            raise RuntimeError(
+                f"权重预取失败：无法连接本机模型服务（{type(exc).__name__}）。请稍后重试。"
+            ) from exc
+        if response.status_code == 404:
+            # 引擎未实现 warmup，权重仍会在首次实际使用时由官方机制加载。
+            return
+        if response.status_code >= 400:
+            raise RuntimeError(
+                f"权重预取失败: HTTP {response.status_code} {response.text[:200]}"
+            )
 
     app.state.model_install_manager = ModelInstallManager(
         REPO_ROOT,

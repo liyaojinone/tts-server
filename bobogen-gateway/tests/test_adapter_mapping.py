@@ -127,6 +127,142 @@ def test_base_adapter_wraps_upstream_error_status_with_body(monkeypatch):
     assert exc.value.details["provider_id"] == "index_tts_2"
 
 
+def _diarization_provider():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        provider_id="campplus_speaker_diarization",
+        runtime=SimpleNamespace(request_timeout_ms=1000),
+        network=SimpleNamespace(base_url="http://127.0.0.1:5113"),
+    )
+
+
+def _diarization_request():
+    from app.schemas.generate import GenerateRequest
+
+    return GenerateRequest(
+        model="campplus_speaker_diarization",
+        task="audio.diarize",
+        input={"audio": "E:/audio/too-short.wav"},
+        output={"format": "json"},
+    )
+
+
+def test_speaker_diarization_adapter_preserves_provider_error_detail(monkeypatch):
+    """R-35：provider 的 400 业务原因必须透传到网关，不能变成 500。"""
+
+    import app.adapters.speaker_diarization as diarization_module
+    from app.core.exceptions import ProviderRequestError
+
+    reason = "音频过短：说话人分离至少需要约 5 秒有效音频，请更换更长的片段后重试。"
+
+    class FakeResponse:
+        status_code = 400
+        text = '{"error": {"code": "INVALID_AUDIO", "message": "%s", "details": {}}}' % reason
+
+        def json(self):
+            return {"error": {"code": "INVALID_AUDIO", "message": reason, "details": {}}}
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(diarization_module.httpx, "AsyncClient", FakeAsyncClient)
+    adapter = diarization_module.SpeakerDiarizationAdapter()
+
+    with pytest.raises(ProviderRequestError) as exc:
+        asyncio.run(adapter.generate(_diarization_provider(), _diarization_request()))
+
+    assert exc.value.code == "PROVIDER_REQUEST_FAILED"
+    assert exc.value.status_code == 400
+    assert reason in exc.value.message
+    assert exc.value.details["upstream_status"] == 400
+    assert exc.value.details["upstream_path"] == "/v1/diarize"
+    assert exc.value.details["provider_error_code"] == "INVALID_AUDIO"
+    assert exc.value.details["provider_id"] == "campplus_speaker_diarization"
+
+
+def test_speaker_diarization_adapter_maps_provider_500_to_bad_gateway(monkeypatch):
+    """R-35：provider 5xx 时带上响应体文本，映射为 502 而不是裸 500。"""
+
+    import app.adapters.speaker_diarization as diarization_module
+    from app.core.exceptions import ProviderRequestError
+
+    class FakeResponse:
+        status_code = 500
+        text = "RuntimeError: CUDA out of memory"
+
+        def json(self):
+            raise ValueError("not json")
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(diarization_module.httpx, "AsyncClient", FakeAsyncClient)
+    adapter = diarization_module.SpeakerDiarizationAdapter()
+
+    with pytest.raises(ProviderRequestError) as exc:
+        asyncio.run(adapter.generate(_diarization_provider(), _diarization_request()))
+
+    assert exc.value.status_code == 502
+    assert "CUDA out of memory" in exc.value.message
+    assert exc.value.details["upstream_status"] == 500
+    assert exc.value.details["upstream_body"] == "RuntimeError: CUDA out of memory"
+
+
+def test_speaker_diarization_adapter_reads_fastapi_detail_field(monkeypatch):
+    import app.adapters.speaker_diarization as diarization_module
+    from app.core.exceptions import ProviderRequestError
+
+    class FakeResponse:
+        status_code = 422
+        text = '{"detail": "input.audio is required"}'
+
+        def json(self):
+            return {"detail": "input.audio is required"}
+
+    class FakeAsyncClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def post(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(diarization_module.httpx, "AsyncClient", FakeAsyncClient)
+    adapter = diarization_module.SpeakerDiarizationAdapter()
+
+    with pytest.raises(ProviderRequestError) as exc:
+        asyncio.run(adapter.generate(_diarization_provider(), _diarization_request()))
+
+    assert exc.value.status_code == 422
+    assert "input.audio is required" in exc.value.message
+
+
 def test_speaker_diarization_adapter_routes_task_to_diarize_endpoint():
     from app.adapters.speaker_diarization import SpeakerDiarizationAdapter
 

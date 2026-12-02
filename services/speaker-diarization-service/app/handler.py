@@ -14,6 +14,22 @@ def _truthy(value: str | None) -> bool:
     return str(value or "").lower() in {"1", "true", "yes", "on"}
 
 
+class InvalidAudioError(ValueError):
+    """输入音频不满足业务要求（例如有效时长过短），属于可预期的 4xx。"""
+
+
+def business_error_message(exc: BaseException) -> str:
+    """把 ModelScope 等底层断言/异常翻译成用户可读的中文原因。"""
+
+    text = str(exc).strip()
+    lowered = text.lower()
+    if "duration is too short" in lowered or "too short" in lowered:
+        return "音频过短：说话人分离至少需要约 5 秒有效音频，请更换更长的片段后重试。"
+    if "audio duration" in lowered:
+        return f"音频时长不满足说话人分离要求（{text}），请更换更长的片段后重试。"
+    return text or "音频无法用于说话人分离，请检查文件后重试。"
+
+
 class SpeakerDiarizationHandler:
     def __init__(self, test_mode: bool = False):
         self.test_mode = test_mode or _truthy(os.environ.get("SPEAKER_DIARIZATION_TEST_MODE"))
@@ -82,7 +98,12 @@ class SpeakerDiarizationHandler:
         oracle_num = request.parameters.get("oracle_num")
         if oracle_num is not None:
             kwargs["oracle_num"] = int(oracle_num)
-        result = pipeline(str(audio), **kwargs)
+        try:
+            result = pipeline(str(audio), **kwargs)
+        except AssertionError as exc:
+            # ModelScope 对短音频抛 AssertionError（"effective audio duration is too short"）。
+            # 这是用户输入问题，必须转成业务异常，不能裸奔成 500。
+            raise InvalidAudioError(business_error_message(exc)) from exc
         return {
             "model": self.model_id,
             "clip_start": clip_start,

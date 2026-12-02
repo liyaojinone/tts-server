@@ -170,6 +170,51 @@ def offload_semantic_model(tts, target: str = "cpu") -> bool:
     return True
 
 
+def offload_emotion_model(tts, target: str = "cpu") -> bool:
+    """把 Qwen 情感分类模型搬到 target 设备，返回是否真的搬成功。
+
+    该模型由官方用 ``device_map="auto"`` 加载（infer_v2.py:723-727），
+    直接 ``model.to("cpu")`` 会抛 "You can't move a model that has some modules
+    offloaded to cpu or disk"，异常一旦被吞掉，模型就继续躺在显存里——6GB 卡上
+    这 1.1GB 正是溢出的临界点。所以先摘掉 accelerate 的 hook、清掉 hf_device_map，
+    再执行搬运。
+    """
+
+    if should_keep_emotion_model_on_gpu():
+        return False
+    model = getattr(getattr(tts, "qwen_emo", None), "model", None)
+    if model is None:
+        return False
+    before = _free_vram_mib()
+    try:
+        if getattr(model, "hf_device_map", None) is not None:
+            from accelerate.hooks import remove_hook_from_module
+
+            remove_hook_from_module(model, recurse=True)
+            try:
+                del model.hf_device_map
+            except AttributeError:
+                model.hf_device_map = None
+        model.to(target)
+    except Exception as exc:  # noqa: BLE001 - 搬不走只损失显存收益，不影响正确性
+        print(f">> emotion model offload failed: {exc!r}", flush=True)
+        return False
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    after = _free_vram_mib()
+    if before != float("inf") and after != float("inf"):
+        print(
+            f">> emotion model moved to {target}, free VRAM {before:.0f} -> {after:.0f} MiB",
+            flush=True,
+        )
+    return True
+
+
 def apply_cfm_tuning(tts) -> Optional[dict]:
     """按环境变量覆盖 CFM 的采样步数 / CFG 强度；未配置时不做任何事。"""
     steps = _env_int("INDEXTTS_CFM_STEPS")

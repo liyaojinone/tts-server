@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+import sys
 
 import pytest
 
@@ -71,6 +72,22 @@ def test_offload_skips_when_model_already_on_cpu():
 def test_offload_skips_without_semantic_model():
     tts = SimpleNamespace()
     assert runtime_tuning.offload_semantic_model(tts, "cpu") is False
+
+
+def test_offload_emotion_model_removes_dispatch_hook_before_moving(monkeypatch):
+    monkeypatch.setenv("INDEXTTS_KEEP_EMOTION_MODEL_ON_GPU", "0")
+    model = _FakeModel()
+    model.hf_device_map = {"": "cuda:0"}
+    tts = _tts(qwen_emo=SimpleNamespace(model=model))
+    removed = []
+    monkeypatch.setitem(sys.modules, "accelerate.hooks", SimpleNamespace(
+        remove_hook_from_module=lambda module, recurse: removed.append((module, recurse)),
+    ))
+
+    assert runtime_tuning.offload_emotion_model(tts) is True
+    assert removed == [(model, True)]
+    assert not hasattr(model, "hf_device_map")
+    assert model.moved == ["cpu"]
 
 
 def test_cfm_tuning_noop_without_env(monkeypatch):

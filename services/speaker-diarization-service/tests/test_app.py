@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -64,6 +65,70 @@ def test_speaker_diarization_service_rejects_unsupported_task():
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "UNSUPPORTED_TASK"
+
+
+def test_speaker_diarization_short_audio_returns_400_with_chinese_reason(monkeypatch):
+    """R-35：ModelScope 的短音频 AssertionError 必须变成 400 + 中文原因，不能是 500。"""
+
+    import app.handler as handler_module
+    from app.main import create_app
+
+    class ShortAudioPipeline:
+        def __call__(self, audio, **kwargs):
+            raise AssertionError(
+                "modelscope error: The effective audio duration is too short."
+            )
+
+    monkeypatch.setattr(
+        handler_module.SpeakerDiarizationHandler,
+        "_load_pipeline",
+        lambda self: ShortAudioPipeline(),
+    )
+
+    app = create_app(test_mode=False)
+    client = TestClient(app)
+
+    response = client.post(
+        "/v1/diarize",
+        json={
+            "model": "campplus_speaker_diarization",
+            "task": "audio.diarize",
+            "input": {"audio": "E:/audio/too-short.wav"},
+            "output": {"format": "json"},
+        },
+    )
+
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["error"]["code"] == "INVALID_AUDIO"
+    assert "音频过短" in payload["error"]["message"]
+
+
+def test_speaker_diarization_handler_wraps_short_audio_as_invalid_audio(monkeypatch):
+    from app.handler import InvalidAudioError, SpeakerDiarizationHandler
+    from bobogen_protocol.models import GenerateRequest
+
+    handler = SpeakerDiarizationHandler(test_mode=False)
+
+    class ShortAudioPipeline:
+        def __call__(self, audio, **kwargs):
+            raise AssertionError(
+                "modelscope error: The effective audio duration is too short."
+            )
+
+    monkeypatch.setattr(handler, "_load_pipeline", lambda: ShortAudioPipeline())
+
+    with pytest.raises(InvalidAudioError) as exc:
+        handler.diarize(
+            GenerateRequest(
+                model="campplus_speaker_diarization",
+                task="audio.diarize",
+                input={"audio": "E:/audio/too-short.wav"},
+                output={"format": "json"},
+            )
+        )
+
+    assert "音频过短" in str(exc.value)
 
 
 def test_speaker_diarization_normalizes_modelscope_text_output(monkeypatch):

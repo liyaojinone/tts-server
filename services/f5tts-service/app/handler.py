@@ -2,6 +2,7 @@ from pathlib import Path
 import os
 import sys
 import tempfile
+from threading import Lock
 from typing import Optional
 
 from bobogen_protocol.models import CloneResponse, CloneStatusResponse, HealthResponse, Voice, VoicesResponse
@@ -88,6 +89,7 @@ class F5TTSHandler:
     def __init__(self, test_mode: bool = False):
         self.test_mode = test_mode
         self.tts = None
+        self._initialization_lock = Lock()
         profile_dir = os.environ.get("F5TTS_PROFILE_DIR")
         self.profile_store = ProfileStore(
             Path(profile_dir) if profile_dir else ROOT_DIR / "services" / "f5tts-service" / "data" / "profiles"
@@ -96,25 +98,28 @@ class F5TTSHandler:
     def _ensure_tts(self):
         if self.test_mode:
             return None
-        if self.tts is None:
-            from f5_tts.api import F5TTS
+        with self._initialization_lock:
+            if self.tts is None:
+                from f5_tts.api import F5TTS
 
-            ckpt_file = find_local_ckpt_file() or ""
-            vocab_file = VOCAB_FILE if Path(VOCAB_FILE).exists() else ""
+                ckpt_file = find_local_ckpt_file() or ""
+                vocab_file = VOCAB_FILE if Path(VOCAB_FILE).exists() else ""
 
-            self.tts = F5TTS(
-                model=MODEL_NAME,
-                hf_cache_dir=HF_CACHE_DIR,
-                vocab_file=vocab_file,
-                ckpt_file=ckpt_file,
-                vocoder_local_path=find_local_vocoder_path(),
-            )
+                self.tts = F5TTS(
+                    model=MODEL_NAME,
+                    hf_cache_dir=HF_CACHE_DIR,
+                    vocab_file=vocab_file,
+                    ckpt_file=ckpt_file,
+                    vocoder_local_path=find_local_vocoder_path(),
+                )
         return self.tts
 
     async def health(self):
         return HealthResponse(status="ok", model="F5-TTS", version=MODEL_NAME).model_dump()
 
-    async def warmup(self):
+    def warmup(self):
+        """同步加载权重；由 HTTP 层放到线程池执行，避免阻塞 /v1/health。"""
+
         if self.test_mode:
             return {"status": "ok", "mode": "test"}
         self._ensure_tts()

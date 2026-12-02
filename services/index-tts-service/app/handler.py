@@ -12,7 +12,7 @@ from bobogen_service_kit.profiles import ProfileStore
 from app import postprocess
 from app.emotion import resolve_emotion_controls
 from app.runtime_tuning import apply as apply_runtime_tuning
-from app.runtime_tuning import should_keep_emotion_model_on_gpu
+from app.runtime_tuning import offload_emotion_model
 
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
@@ -21,6 +21,38 @@ INDEXTTS_MODEL_DIR = Path(os.environ.get("INDEXTTS_MODEL_DIR", ROOT_DIR / "model
 
 if str(INDEXTTS_REPO_DIR) not in sys.path:
     sys.path.insert(0, str(INDEXTTS_REPO_DIR))
+
+# indextts 包的 infer_v2.py/infer.py 在 import 时把 HF_HUB_CACHE 硬编码为相对路径
+# ./checkpoints/hf_cache，会覆盖 start.ps1 设置的 HUGGINGFACE_HUB_CACHE，导致运行期
+# 找不到安装器写入 models/index-tts/hf-home/hub 的权重（w2v-bert 等）。
+# 模块导入时先固定一次，_ensure_tts 在 import 上游模块后再固定一次。
+INDEXTTS_HF_HOME = ROOT_DIR / "models" / "index-tts" / "hf-home"
+INDEXTTS_HF_HUB_CACHE = INDEXTTS_HF_HOME / "hub"
+
+os.environ["HF_HOME"] = str(INDEXTTS_HF_HOME)
+os.environ["HF_HUB_CACHE"] = str(INDEXTTS_HF_HUB_CACHE)
+os.environ["HUGGINGFACE_HUB_CACHE"] = str(INDEXTTS_HF_HUB_CACHE)
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+import huggingface_hub.constants as _HF_CONSTANTS  # noqa: E402
+
+
+def pin_huggingface_cache() -> None:
+    """把 Hugging Face 缓存固定到项目内 hf-home。
+
+    indextts 的 infer_v2.py/infer.py 在 import 时把 HF_HUB_CACHE 写成相对路径，
+    运行期再加载权重会找不到安装器下载的文件；huggingface_hub 通过
+    constants.HF_HUB_CACHE 取缓存目录，因此每次 import 上游模块后都要重新固定。
+    """
+
+    os.environ["HF_HOME"] = str(INDEXTTS_HF_HOME)
+    os.environ["HF_HUB_CACHE"] = str(INDEXTTS_HF_HUB_CACHE)
+    os.environ["HUGGINGFACE_HUB_CACHE"] = str(INDEXTTS_HF_HUB_CACHE)
+    _HF_CONSTANTS.HF_HOME = str(INDEXTTS_HF_HOME)
+    _HF_CONSTANTS.HF_HUB_CACHE = str(INDEXTTS_HF_HUB_CACHE)
+
+
+pin_huggingface_cache()
 
 
 def env_flag(name: str, default: bool) -> bool:
@@ -189,22 +221,35 @@ class IndexTTSHandler:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
     async def startup(self):
+        # ready 只表示“权重已加载、可直接推理”。目录存在只说明具备加载条件，不代表模型可用；
+        # 必须等 _ensure_tts() 真正加载成功后才置 True（_ensure_tts 内已有对应赋值）。
+        self.ready = False
         if self.test_mode:
             self.ready = True
             return
-        self.ready = INDEXTTS_REPO_DIR.exists() and INDEXTTS_MODEL_DIR.exists()
-        if not self.ready:
+        if not (INDEXTTS_REPO_DIR.exists() and INDEXTTS_MODEL_DIR.exists()):
             self.last_error = "IndexTTS repository or checkpoints directory is missing"
             return
-        if env_flag("INDEXTTS_PRELOAD_ON_STARTUP", False):
-            self._ensure_tts()
+        try:
+            if env_flag("INDEXTTS_PRELOAD_ON_STARTUP", False):
+                self._ensure_tts()
+            self.last_error = None
+        except Exception as exc:
+            self.ready = False
+            self.last_error = str(exc)
+            raise
 
     async def warmup(self):
         if self.test_mode:
             return {"status": "ok", "mode": "test"}
-        self._ensure_tts()
-        self.ready = True
-        self.last_error = None
+        try:
+            self._ensure_tts()
+            self.ready = True
+            self.last_error = None
+        except Exception as exc:
+            self.ready = False
+            self.last_error = str(exc)
+            raise
         return {"status": "ready", "model": "IndexTTS2"}
 
     async def health(self):
@@ -269,6 +314,9 @@ class IndexTTSHandler:
         if self.tts is None:
             from indextts.infer_v2 import IndexTTS2
 
+            # 上游模块 import 时把 HF_HUB_CACHE 改成了相对路径，加载权重前重新固定。
+            pin_huggingface_cache()
+
             with pushd(INDEXTTS_REPO_DIR):
                 self.tts = IndexTTS2(
                     cfg_path=str(INDEXTTS_MODEL_DIR / "config.yaml"),
@@ -297,23 +345,9 @@ class IndexTTSHandler:
         必须搬走（档位定义见 app/runtime_tuning.py）。
         INDEXTTS_KEEP_EMOTION_MODEL_ON_GPU 显式设置时优先。
         """
-        if should_keep_emotion_model_on_gpu():
-            return
-        model = getattr(getattr(self.tts, "qwen_emo", None), "model", None)
-        if model is None or not hasattr(model, "to"):
-            return
-        try:
-            model.to("cpu")
-        except Exception:
-            # 移不走不影响合成正确性，只是损失显存收益
-            return
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+        # 搬运细节（摘 accelerate hook、清 hf_device_map、回收缓存）都在
+        # runtime_tuning.offload_emotion_model 里，失败会打印原因而不是静默吞掉。
+        offload_emotion_model(self.tts)
 
     async def synthesize(self, request, reference_audio=None, reference_text=None):
         profile = None

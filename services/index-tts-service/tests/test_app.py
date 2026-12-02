@@ -1,3 +1,5 @@
+import asyncio
+
 from fastapi.testclient import TestClient
 
 
@@ -167,6 +169,51 @@ def test_indextts_startup_preloads_model_when_not_in_test_mode(tmp_path, monkeyp
     assert preload_calls["count"] == 1
     assert health.status_code == 200
     assert health.json()["ready"] is True
+
+
+def test_indextts_startup_reports_not_ready_until_model_loaded(tmp_path, monkeypatch):
+    monkeypatch.delenv("INDEXTTS_PRELOAD_ON_STARTUP", raising=False)
+    monkeypatch.setenv("INDEXTTS_PROFILE_DIR", str(tmp_path / "profiles"))
+    monkeypatch.setenv("INDEXTTS_OUTPUT_DIR", str(tmp_path / "outputs"))
+
+    from app import handler as handler_module
+
+    handler = handler_module.IndexTTSHandler()
+    asyncio.run(handler.startup())
+
+    # 目录存在只代表具备加载条件；懒加载模式下启动完成不代表权重可用。
+    assert handler.ready is False
+    health = asyncio.run(handler.health())
+    assert health["ready"] is False
+
+
+def test_indextts_warmup_marks_ready_after_model_loaded(tmp_path, monkeypatch):
+    monkeypatch.delenv("INDEXTTS_PRELOAD_ON_STARTUP", raising=False)
+    monkeypatch.setenv("INDEXTTS_PROFILE_DIR", str(tmp_path / "profiles"))
+    monkeypatch.setenv("INDEXTTS_OUTPUT_DIR", str(tmp_path / "outputs"))
+
+    from app import handler as handler_module
+
+    load_calls = {"count": 0}
+
+    def fake_ensure_tts(self):
+        load_calls["count"] += 1
+        self.tts = object()
+        self.last_error = None
+        return self.tts
+
+    monkeypatch.setattr(handler_module.IndexTTSHandler, "_ensure_tts", fake_ensure_tts)
+
+    handler = handler_module.IndexTTSHandler()
+    asyncio.run(handler.startup())
+    assert handler.ready is False
+
+    result = asyncio.run(handler.warmup())
+
+    assert result == {"status": "ready", "model": "IndexTTS2"}
+    assert load_calls["count"] == 1
+    assert asyncio.run(handler.health())["ready"] is True
+
 
 def _fake_handler_with_emotion_model():
     from types import SimpleNamespace

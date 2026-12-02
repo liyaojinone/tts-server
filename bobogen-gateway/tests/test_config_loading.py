@@ -3,6 +3,15 @@ from pathlib import Path
 import pytest
 
 
+def test_ignores_retired_f5_provider_config_left_by_upgrade(tmp_path):
+    from app.config import load_provider_configs
+
+    (tmp_path / "f5tts-windows.yaml").write_text(
+        "provider_id: f5_tts\nprovider_type: f5-tts\nenabled: true\n", encoding="utf-8"
+    )
+    assert load_provider_configs(tmp_path) == []
+
+
 def test_load_provider_configs():
     from app.config import load_provider_configs
 
@@ -15,9 +24,9 @@ def test_load_provider_configs():
 
     assert provider_ids == {
         "cosyvoice2",
-        "f5_tts",
         "gpt_sovits_v2pro",
         "index_tts_2",
+        "index_tts_2_5",
         "campplus_speaker_diarization",
         "qwen3_forced_aligner_0_6b",
         "qwen3_asr_0_6b",
@@ -30,7 +39,6 @@ def test_load_provider_configs():
     }
     assert provider_types == {
         "cosyvoice",
-        "f5-tts",
         "gptsovits",
         "indextts",
         "qwen3-asr",
@@ -51,7 +59,6 @@ def test_target_providers_launch_repository_local_services():
 
     expected = {
         "cosyvoice2": ("cosyvoice-service", "COSYVOICE_REPO_DIR", r"models\cosyvoice\repo"),
-        "f5_tts": ("f5tts-service", "F5TTS_REPO_DIR", r"models\f5-tts\repo"),
         "gpt_sovits_v2pro": ("gptsovits-service", "GPTSOVITS_REPO_DIR", r"models\gpt-sovits\repo"),
     }
     for provider_id, (service_dir, repo_env, repo_suffix) in expected.items():
@@ -242,7 +249,6 @@ def test_versioned_tts_provider_configs_use_distinct_ids_models_and_ports():
 
     expected = {
         "cosyvoice2": ("cosyvoice2", "cosyvoice", 5101),
-        "f5_tts": ("f5_tts", "f5-tts", 5102),
         "gpt_sovits_v2pro": ("gpt_sovits_v2pro", "gptsovits", 5103),
         "index_tts_2": ("index_tts_2", "indextts", 5104),
         "voxcpm2": ("voxcpm2", "voxcpm", 5105),
@@ -291,7 +297,7 @@ def _write_provider_config(
         f"""
 provider_id: {provider_id}
 model_id: {model_id}
-provider_type: f5-tts
+provider_type: gptsovits
 display_name: Test provider
 runtime:
   root_dir: C:/service

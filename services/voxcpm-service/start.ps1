@@ -63,6 +63,16 @@ $env:VOXCPM_PRELOAD_ON_STARTUP = if ($env:VOXCPM_PRELOAD_ON_STARTUP) { $env:VOXC
 $env:VOXCPM_LOAD_DENOISER = if ($env:VOXCPM_LOAD_DENOISER) { $env:VOXCPM_LOAD_DENOISER } else { "false" }
 $env:VOXCPM_OPTIMIZE = if ($env:VOXCPM_OPTIMIZE) { $env:VOXCPM_OPTIMIZE } else { "false" }
 
+# 6 GB 卡跑 2B 模型处于临界状态：让分配器在占用超过 75% 时主动回收缓存块，
+# 避免保留大量空闲块把显存顶到溢出（溢出到系统内存后每步前向都要走 PCIe）。
+# 注意 expandable_segments 在 Windows 上不受支持，会被 torch 忽略，不要用。
+if (-not $env:PYTORCH_CUDA_ALLOC_CONF) {
+    $env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.75"
+}
+# AudioVAE 默认只在编码/解码瞬间占显存，token 循环期间退回内存（省约 360 MB）。
+# 实测：6 GB 卡上溢出从 899 MB 降到 243 MB，单步从 3.4 s 降到 0.27 s。
+$env:VOXCPM_OFFLOAD_VAE = if ($env:VOXCPM_OFFLOAD_VAE) { $env:VOXCPM_OFFLOAD_VAE } else { "true" }
+
 Write-Host "Model: $env:VOXCPM_MODEL_ID"
 Write-Host "REPO: $env:VOXCPM_REPO_DIR"
 Write-Host "MODEL: $env:VOXCPM_MODEL_DIR"

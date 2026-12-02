@@ -10,6 +10,26 @@ class _FakeTokenProtector:
         return ciphertext.removeprefix(b"encrypted:")[::-1]
 
 
+def test_pip_probe_uses_advertised_presets_and_only_ranks_reachable_sources(monkeypatch):
+    from app.main import create_app
+    from app.routers import management
+
+    client = TestClient(create_app())
+    config = client.get("/api/model-source-config").json()
+    first, second = [preset["url"] for preset in config["pip_presets"][:2]]
+
+    def probe(urls):
+        assert urls == [first, second]
+        return [{"url": first, "ok": False}, {"url": second, "ok": True, "bytes_per_second": 1000}]
+
+    monkeypatch.setattr(management, "probe_indexes", probe)
+    route = "/api/model-source-config/pip-probe"
+    response = client.post(route, json={"urls": [first, second, second]})
+    assert response.status_code == 200
+    assert response.json()["ranked"] == [second]
+    assert client.post(route, json={"urls": ["https://example.invalid/simple/"]}).status_code == 400
+
+
 def test_management_page_is_served_by_gateway():
     from app.main import create_app
 
@@ -49,9 +69,9 @@ def test_management_catalog_contains_all_configured_local_models_and_repository_
     assert {model["id"] for model in MODEL_CATALOG} == configured_ids
     assert {model["id"] for model in models} == {
         "cosyvoice2",
-        "f5_tts",
         "gpt_sovits_v2pro",
         "index_tts_2",
+        "index_tts_2_5",
         "voxcpm2",
         "stable_audio_3_small_sfx",
         "stable_audio_3_small_music",
@@ -105,12 +125,6 @@ def test_management_catalog_contains_all_configured_local_models_and_repository_
         "services/qwen3-asr-service/.venv-aligner/Scripts/python.exe"
     )
 
-    f5 = next(model for model in MODEL_CATALOG if model["id"] == "f5_tts")
-    assert f5["resource_root"] == "models/f5-tts/repo"
-    assert f5["runtime_weight_policy"] == "upstream_managed"
-    assert f5["required_paths"] == [
-        "models/f5-tts/repo",
-    ]
 
 
 def test_cosyvoice_catalog_requires_install_receipt():
@@ -124,11 +138,6 @@ def test_cosyvoice_catalog_requires_install_receipt():
         "runtime/model-install-state/cosyvoice2.json"
     )
 
-    f5 = next(model for model in MODEL_CATALOG if model["id"] == "f5_tts")
-    assert f5["installation_environment"].endswith(
-        "services/f5tts-service/.venv/Scripts/python.exe"
-    )
-    assert f5["installation_marker"].endswith("runtime/model-install-state/f5_tts.json")
 
     voxcpm = next(model for model in MODEL_CATALOG if model["id"] == "voxcpm2")
     assert voxcpm["installation_environment"].endswith(
@@ -263,33 +272,160 @@ def test_model_source_config_route_defaults_to_off_and_updates_project_config(tm
     initial = client.get("/api/model-source-config")
     assert initial.status_code == 200
     assert initial.json()["config"] == {
-        "enabled": False,
+        "modelscope_enabled": False,
+        "pip_mirror_enabled": False,
         "hf_endpoint": None,
         "modelscope_domain": None,
+        "pip_index_url": None,
+        # 兼容旧版内置管理页的只读字段。
+        "enabled": False,
     }
 
-    updated = client.put(
-        "/api/model-source-config",
-        json={
-            "enabled": True,
-            "hf_endpoint": "https://hf-mirror.com/",
-            "modelscope_domain": "www.modelscope.cn",
-        },
-    )
+    # 只开模型镜像：地址缺省走内置镜像，pip 开关保持关闭。
+    updated = client.put("/api/model-source-config", json={"modelscope_enabled": True})
     assert updated.status_code == 200
-    assert updated.json()["config"]["hf_endpoint"] == "https://hf-mirror.com"
-    assert updated.json()["config"]["enabled"] is True
+    assert updated.json()["config"] == {
+        "modelscope_enabled": True,
+        "pip_mirror_enabled": False,
+        "hf_endpoint": "https://hf-mirror.com",
+        "modelscope_domain": "www.modelscope.cn",
+        "pip_index_url": None,
+        # 兼容旧版内置管理页：enabled 跟随模型镜像开关。
+        "enabled": True,
+    }
     assert updated.json()["restart_required"] is True
+
+    # 只开 pip 镜像：不影响已配置的模型镜像端点。
+    preset_index = initial.json()["pip_presets"][0]["url"]
+    rejected = client.put(
+        "/api/model-source-config",
+        json={"pip_mirror_enabled": True, "pip_index_url": "https://pypi.example.com/simple/"},
+    )
+    assert rejected.status_code == 400
+    pip_only = client.put(
+        "/api/model-source-config",
+        json={"pip_mirror_enabled": True, "pip_index_url": preset_index},
+    )
+    assert pip_only.status_code == 200
+    assert pip_only.json()["config"]["pip_index_url"] == preset_index
+    assert pip_only.json()["config"]["modelscope_enabled"] is True
+    assert pip_only.json()["config"]["hf_endpoint"] == "https://hf-mirror.com"
+
+    custom = client.put(
+        "/api/model-source-config",
+        json={"hf_endpoint": "https://mirror.example.com/", "modelscope_domain": "www.modelscope.cn"},
+    )
+    assert custom.status_code == 200
+    assert custom.json()["config"]["hf_endpoint"] == "https://mirror.example.com"
 
     invalid = client.put(
         "/api/model-source-config",
-        json={"enabled": True, "hf_endpoint": None, "modelscope_domain": None},
+        json={"pip_mirror_enabled": True, "pip_index_url": "not-a-url"},
     )
     assert invalid.status_code == 400
 
-    disabled = client.put("/api/model-source-config", json={"enabled": False})
+    # 只关模型镜像：pip 设置原样保留。
+    disabled = client.put("/api/model-source-config", json={"modelscope_enabled": False})
     assert disabled.status_code == 200
-    assert disabled.json()["config"]["enabled"] is False
+    assert disabled.json()["config"]["modelscope_enabled"] is False
+    assert disabled.json()["config"]["pip_mirror_enabled"] is True
+    assert disabled.json()["config"]["pip_index_url"] == preset_index
+    assert disabled.json()["config"]["hf_endpoint"] is None
+
+
+def test_model_services_endpoints_follow_model_source_config(tmp_path, monkeypatch):
+    from app.main import create_app
+    from app.services.model_source import ModelSourceConfigStore
+
+    # 本机 runtime/model-source-config.json 可能已启用镜像，替换成临时 store 保证隔离
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    app = create_app()
+    store = ModelSourceConfigStore(tmp_path / "model-source-config.json")
+    app.state.model_source_config_store = store
+    app.state.process_manager.source_config_store = store
+    app.state.model_install_manager._source_config_store = store
+    client = TestClient(app)
+
+    updated = client.put(
+        "/api/model-source-config",
+        json={"modelscope_enabled": True, "hf_endpoint": "https://mirror.example.com"},
+    )
+    assert updated.status_code == 200
+
+    status_models = client.get("/api/model-services/status").json()["models"]
+    catalog_models = client.get("/api/model-services/catalog").json()["models"]
+    assert status_models and catalog_models
+    assert {model["configured_endpoint"] for model in status_models} == {
+        "https://mirror.example.com"
+    }
+    assert {model["configured_endpoint"] for model in catalog_models} == {
+        "https://mirror.example.com"
+    }
+
+    # 只开 pip 镜像不能影响模型权重来源：configured_endpoint 仍是官方站
+    client.put("/api/model-source-config", json={"pip_mirror_enabled": True, "modelscope_enabled": False})
+    pip_only_models = client.get("/api/model-services/status").json()["models"]
+    assert {model["configured_endpoint"] for model in pip_only_models} == {
+        "https://huggingface.co"
+    }
+
+    # 关闭模型镜像后回退到环境变量；环境变量也没有时回退官方站
+    client.put("/api/model-source-config", json={"modelscope_enabled": False})
+    fallen_back = client.get("/api/model-services/status").json()["models"]
+    assert {model["configured_endpoint"] for model in fallen_back} == {
+        "https://huggingface.co"
+    }
+
+    monkeypatch.setenv("HF_ENDPOINT", "https://env-mirror.example.com")
+    env_models = client.get("/api/model-services/catalog").json()["models"]
+    assert {model["configured_endpoint"] for model in env_models} == {
+        "https://env-mirror.example.com"
+    }
+
+
+def test_catalog_payload_includes_mirror():
+    from app.main import create_app
+
+    client = TestClient(create_app())
+    response = client.get("/api/model-services/catalog")
+
+    assert response.status_code == 200
+    models = {model["id"]: model for model in response.json()["models"]}
+
+    # 客户端只读这份能力数据，不写死模型 id。
+    for model in models.values():
+        mirror = model["mirror"]
+        assert mirror["level"] in {"full", "partial", "none"}
+        assert isinstance(mirror["channels"], list)
+        assert isinstance(mirror["limitations"], list)
+
+    full = models["tiger-dnr"]["mirror"]
+    assert full["level"] == "full"
+    assert full["channels"] == ["huggingface", "pip"]
+    assert full["limitations"] == []
+
+    partial = models["campplus_speaker_diarization"]["mirror"]
+    assert partial["level"] == "partial"
+    # 权重本身来自 ModelScope（国内源），pip 依赖走镜像，因此标注为部分加速。
+    assert partial["channels"] == ["modelscope", "pip"]
+    assert partial["limitations"]
+
+    # 有 ModelScope 等价仓库的模型额外标注 modelscope 通道（开关开启时优先走国内源）。
+    qwen = models["qwen3_asr_0_6b"]["mirror"]
+    assert qwen["level"] == "full"
+    assert qwen["channels"] == ["modelscope", "huggingface", "pip"]
+
+
+def test_status_payload_includes_mirror():
+    from app.main import create_app
+
+    client = TestClient(create_app())
+    response = client.get("/api/model-services/status")
+
+    assert response.status_code == 200
+    models = {model["id"]: model for model in response.json()["models"]}
+    assert models["campplus_speaker_diarization"]["mirror"]["level"] == "partial"
+    assert models["qwen3_asr_0_6b"]["mirror"]["level"] == "full"
 
 
 def test_huggingface_credential_routes_only_expose_masked_token_metadata(tmp_path):
@@ -421,6 +557,70 @@ def test_management_model_download_is_an_idempotent_background_job(monkeypatch):
             marker.unlink(missing_ok=True)
 
 
+def test_management_model_download_queues_when_another_job_is_running():
+    """R-09：已有任务在跑时，新请求返回 202 + queued，而不是 409。"""
+
+    import threading
+
+    from app.main import create_app
+
+    app = create_app()
+    manager = app.state.model_install_manager
+    first_started = threading.Event()
+    release = threading.Event()
+    executed: list[str] = []
+
+    def blocking_run(model, operation, progress, **kwargs):
+        executed.append(model["id"])
+        if model["id"] == "index_tts_2":
+            first_started.set()
+            assert release.wait(timeout=10), "测试未释放第一个任务"
+
+    manager._installer.run = blocking_run  # type: ignore[assignment]
+    client = TestClient(app)
+    try:
+        first = client.post("/api/model-services/index_tts_2/download")
+        assert first.status_code == 202
+        job = first.json()["job"]
+        assert first_started.wait(timeout=10)
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            running = client.get(f"/api/model-services/jobs/{job['id']}").json()["job"]
+            if running["state"] == "running":
+                break
+            time.sleep(0.02)
+        assert running["state"] == "running"
+        assert running["queue_position"] is None
+
+        second = client.post("/api/model-services/cosyvoice2/repair")
+        assert second.status_code == 202
+        queued = second.json()["job"]
+        assert queued["state"] == "queued"
+        assert queued["step"] == "queued"
+        assert queued["queue_position"] == 1
+        assert queued["model_id"] == "cosyvoice2"
+
+        listed = {item["id"]: item for item in client.get("/api/model-services/jobs").json()["jobs"]}
+        assert listed[queued["id"]]["queue_position"] == 1
+        assert listed[running["id"]]["queue_position"] is None
+
+        release.set()
+        for job_id in (running["id"], queued["id"]):
+            deadline = time.monotonic() + 10
+            final = queued
+            while time.monotonic() < deadline:
+                final = client.get(f"/api/model-services/jobs/{job_id}").json()["job"]
+                if final["state"] in {"succeeded", "failed"}:
+                    break
+                time.sleep(0.02)
+            assert final["state"] == "succeeded", final
+            assert final["queue_position"] is None
+        assert executed == ["index_tts_2", "cosyvoice2"]
+    finally:
+        release.set()
+
+
 def test_management_model_actions_reject_unknown_models():
     from app.main import create_app
 
@@ -429,6 +629,7 @@ def test_management_model_actions_reject_unknown_models():
     response = client.post("/api/model-services/not-a-model/repair")
 
     assert response.status_code == 404
+    assert client.post("/api/model-services/f5_tts/install").status_code == 404
 
 
 def test_resource_detection_rejects_empty_files_and_directories(tmp_path):
@@ -464,11 +665,15 @@ def test_model_installer_repair_refills_zero_length_manifest_file(tmp_path, monk
     target.touch()
     installer = ModelInstaller(tmp_path)
     monkeypatch.setattr(installer, "_ensure_source", lambda source, progress: None)
+    monkeypatch.setattr(installer, "_ensure_environment", lambda config, progress: tmp_path / "python")
+    monkeypatch.setattr(installer, "_install_dependencies", lambda *args, **kwargs: None)
     calls = []
 
     def refill(resource, progress):
         calls.append(resource["kind"])
-        target.write_bytes(b"weights")
+        if resource["kind"] == "hf_files":
+            assert any(file["target"] == required_path for file in resource["files"])
+            target.write_bytes(b"weights")
 
     monkeypatch.setattr(installer, "_download_resource", refill)
 
@@ -478,7 +683,7 @@ def test_model_installer_repair_refills_zero_length_manifest_file(tmp_path, monk
         lambda progress: None,
     )
 
-    assert calls[0] == "hf_files"
+    assert "hf_files" in calls
     assert target.read_bytes() == b"weights"
 
 

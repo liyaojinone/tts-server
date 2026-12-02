@@ -119,7 +119,9 @@ function Invoke-NativeMode {
         if ($Daemon) {
             $logPath = Join-Path $gatewayDir "logs\gateway.log"
             New-Item -ItemType File -Force -Path $logPath | Out-Null
-            $daemonScript = "& '$gatewayPython' '$portableLauncher' --repo-root '$root' --packages '$gatewayPackages' --source '$gatewayDir' --module uvicorn -- app.main:create_app --factory --host 0.0.0.0 --port $Port 2>&1 | Out-File -FilePath '$logPath' -Append -Encoding utf8"
+            # 合并 stderr 时先还原成原始文本：Windows PowerShell 5.1 会把原生命令的每行 stderr
+            # 包装成 ErrorRecord，直接 Out-File 会写出 At line/CategoryInfo/NativeCommandError 噪音
+            $daemonScript = "& '$gatewayPython' '$portableLauncher' --repo-root '$root' --packages '$gatewayPackages' --source '$gatewayDir' --module uvicorn -- app.main:create_app --factory --host 0.0.0.0 --port $Port 2>&1 | ForEach-Object { `$_.ToString() } | Out-File -FilePath '$logPath' -Append -Encoding utf8"
             $encodedDaemonScript = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($daemonScript))
             Start-Process powershell.exe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $encodedDaemonScript) -WorkingDirectory $gatewayDir -WindowStyle Hidden
             Write-Host "Gateway 后台启动: http://127.0.0.1:$Port"

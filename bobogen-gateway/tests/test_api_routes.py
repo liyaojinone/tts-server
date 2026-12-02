@@ -18,6 +18,7 @@ def test_health_and_provider_routes():
     providers = providers_response.json()["providers"]
     provider_ids = {provider["provider_id"] for provider in providers}
     assert len(providers) == 13
+    assert "f5_tts" not in provider_ids
     assert "stable_audio_3_small_sfx" in provider_ids
     assert "stable_audio_3_small_music" in provider_ids
     assert "stable_audio_3_medium" in provider_ids
@@ -33,11 +34,10 @@ def test_voices_alias_route():
     app = create_app()
     client = TestClient(app)
 
-    response = client.get("/f5_tts/v1/voices")
-
+    response = client.get("/gpt_sovits_v2pro/v1/voices")
     assert response.status_code == 200
-    # F5-TTS 是零样本克隆模型，未声明占位音色；目录由克隆档案动态生成。
     assert response.json()["total"] == 0
+    assert client.get("/v1/models/f5_tts").status_code == 404
 
 
 def test_provider_start_returns_external_compose_hint():

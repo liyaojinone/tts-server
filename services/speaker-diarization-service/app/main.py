@@ -5,7 +5,11 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from pydantic import ValidationError
 
-from app.handler import SpeakerDiarizationHandler
+from app.handler import (
+    InvalidAudioError,
+    SpeakerDiarizationHandler,
+    business_error_message,
+)
 from bobogen_protocol.models import GenerateRequest
 
 
@@ -55,6 +59,11 @@ def create_app(test_mode: bool = False):
             return handler.diarize(request)
         except ValidationError as exc:
             return _error_response(400, "INVALID_REQUEST", "Request validation failed", {"errors": exc.errors()})
+        except InvalidAudioError as exc:
+            return _error_response(400, "INVALID_AUDIO", str(exc))
+        except AssertionError as exc:
+            # 双保险：模型 pipeline 里尚未包装的断言同样按输入问题返回 400
+            return _error_response(400, "INVALID_AUDIO", business_error_message(exc))
         except ValueError as exc:
             return _error_response(400, "UNSUPPORTED_TASK", str(exc))
         except RuntimeError as exc:

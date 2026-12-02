@@ -1,4 +1,9 @@
+import io
+import json
 import os
+import stat
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -9,55 +14,58 @@ from app.config import REPO_ROOT
 from app.routers.management import MODEL_CATALOG, _detect_model
 from app.services.model_installer import (
     MODEL_INSTALL_PLANS,
+    InstallProgress,
     ModelInstallError,
     ModelInstaller,
     ModelInstallManager,
 )
 
 
-def test_qwen3_install_plan_has_no_weight_download_resources():
+def test_qwen3_install_plans_provision_weight_cache_resources():
     plan = MODEL_INSTALL_PLANS["qwen3_asr_0_6b"]
     assert plan["source"]["url"] == "https://github.com/QwenLM/Qwen3-ASR.git"
     assert plan["source"]["revision"] == "7c6daf77a2421100f5fb066495372c00129d39ff"
-    assert plan["resources"] == []
     assert "environment" in plan
     assert plan["environment"]["venv_dir"] == "services/qwen3-asr-service/.venv"
     assert plan["runtime"]["hf_repo_id"] == "Qwen/Qwen3-ASR-0.6B"
 
+    # 权重原来由 provider 首次加载时才下载；现在预置到运行期使用的 HF 缓存
+    weights = [resource for resource in plan["resources"] if resource["kind"] == "hf_snapshot_cache"]
+    assert len(weights) == 1
+    assert weights[0]["repo_id"] == "Qwen/Qwen3-ASR-0.6B"
+    assert weights[0]["revision"] == "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
+    assert weights[0]["cache_dir"] == "models/qwen3-asr/hf-home/hub"
+    assert "modelscope" not in weights[0]
+
     large_plan = MODEL_INSTALL_PLANS["qwen3_asr_1_7b"]
-    assert large_plan["resources"] == []
     assert large_plan["environment"]["venv_dir"] == "services/qwen3-asr-service/.venv"
     assert large_plan["runtime"]["hf_repo_id"] == "Qwen/Qwen3-ASR-1.7B"
+    large_weights = [
+        resource for resource in large_plan["resources"] if resource["kind"] == "hf_snapshot_cache"
+    ]
+    assert [resource["repo_id"] for resource in large_weights] == ["Qwen/Qwen3-ASR-1.7B"]
+    assert large_weights[0]["cache_dir"] == "models/qwen3-asr/hf-home/hub"
 
     aligner_plan = MODEL_INSTALL_PLANS["qwen3_forced_aligner_0_6b"]
     assert aligner_plan["source"]["url"] == "https://github.com/QwenLM/Qwen3-ASR.git"
-    assert aligner_plan["resources"] == []
     assert aligner_plan["environment"]["venv_dir"] == "services/qwen3-asr-service/.venv-aligner"
-    assert [
-        "git+https://github.com/huggingface/transformers"
-    ] == [command[-1] for command in aligner_plan["environment"]["setup_commands"] if command[-1].startswith("git+")]
+    aligner_weights = [
+        resource
+        for resource in aligner_plan["resources"]
+        if resource["kind"] == "hf_snapshot_cache"
+    ]
+    assert len(aligner_weights) == 1
+    assert aligner_weights[0]["repo_id"] == "Qwen/Qwen3-ForcedAligner-0.6B-hf"
+    assert aligner_weights[0]["cache_dir"] == "models/qwen3-asr/hf-home/hub"
+    assert "modelscope" not in aligner_weights[0]
+    # R-44：pip 直接装 git+https 拉 transformers 主分支，弱网下必卡死且走不了镜像，
+    # 已改为钉稳定版
+    aligner_commands = [command[-1] for command in aligner_plan["environment"]["setup_commands"]]
+    assert "transformers==5.22.2" in aligner_commands
+    assert [item for item in aligner_commands if item.startswith("git+")] == []
     assert aligner_plan["runtime"]["hf_repo_id"] == "Qwen/Qwen3-ForcedAligner-0.6B-hf"
 
-    f5_plan = MODEL_INSTALL_PLANS["f5_tts"]
-    assert f5_plan["source"]["url"] == "https://github.com/SWivid/F5-TTS.git"
-    assert f5_plan["resources"] == []
-    assert f5_plan["environment"]["venv_dir"] == "services/f5tts-service/.venv"
-    assert f5_plan["runtime"]["hf_repo_id"] == "SWivid/F5-TTS"
-
-
-def test_f5tts_install_plan_avoids_heavy_training_packages():
-    plan = MODEL_INSTALL_PLANS["f5_tts"]
-    commands = plan["environment"]["setup_commands"]
-    joined = " ".join(" ".join(command) for command in commands)
-    # 本体用 --no-deps 安装，避免拉入 gradio/torchcodec/bitsandbytes 等训练/CLI 包
-    assert "models/f5-tts/repo" in joined and "--no-deps" in joined
-    assert "gradio" not in joined
-    assert "torchcodec" not in joined
-    assert "bitsandbytes" not in joined
-    # 运行期依赖要装上
-    for dependency in ("transformers", "vocos", "torchdiffeq", "x_transformers", "cached_path"):
-        assert dependency in joined
-    assert plan["installation_marker"].endswith("f5_tts.json")
+    assert "f5_tts" not in MODEL_INSTALL_PLANS
 
 
 def test_voxcpm_install_plan_avoids_heavy_packages():
@@ -181,6 +189,41 @@ def test_resource_download_stops_retrying_and_raises(tmp_path, monkeypatch):
     assert attempts["count"] == installer_module.RESOURCE_DOWNLOAD_ATTEMPTS
 
 
+def test_resource_download_does_not_retry_authentication_errors(tmp_path, monkeypatch):
+    """gated/无效令牌属于确定性失败：不重试，立即失败并提示用户。"""
+
+    from app.services import model_installer as installer_module
+
+    monkeypatch.setattr(installer_module, "RESOURCE_DOWNLOAD_RETRY_DELAY_SECONDS", 0)
+    _register_single_resource_plan(monkeypatch, "gated_auth_model")
+    monkeypatch.setattr(installer_module, "requires_huggingface_token", lambda model_id: True)
+
+    installer = ModelInstaller(tmp_path)
+    monkeypatch.setattr(
+        installer, "_ensure_environment", lambda env_config, progress: tmp_path / "python.exe"
+    )
+    monkeypatch.setattr(installer, "_install_dependencies", lambda *args, **kwargs: None)
+
+    attempts = {"count": 0}
+
+    def gated_failure(resource, progress):
+        attempts["count"] += 1
+        raise ModelInstallError(
+            "401 Client Error. Cannot access gated repo for url "
+            "https://huggingface.co/stabilityai/stable-audio-3-small-sfx/resolve/x/.gitattributes"
+        )
+
+    monkeypatch.setattr(installer, "_download_resource", gated_failure)
+
+    events = []
+    with pytest.raises(ModelInstallError) as excinfo:
+        installer.run({"id": "gated_auth_model", "required_paths": []}, "download", events.append)
+
+    assert attempts["count"] == 1, "认证类错误不应进入重试循环"
+    assert not any("自动重试" in event.message for event in events)
+    assert "受限（gated）模型" in str(excinfo.value)
+
+
 def test_install_disables_huggingface_xet_by_default(tmp_path, monkeypatch):
     installer = ModelInstaller(tmp_path)
     monkeypatch.setattr(installer, "_ensure_source", lambda source, progress: None)
@@ -278,6 +321,7 @@ def test_indextts_install_plan_provisions_environment_and_runtime_weights():
 def test_hf_snapshot_cache_writes_main_ref_for_pinned_revision(tmp_path, monkeypatch):
     installer = ModelInstaller(tmp_path)
     monkeypatch.setattr(installer, "_hf_module", lambda: (None, lambda **kwargs: None))
+    monkeypatch.setattr(installer, "_hf_repo_total_bytes", lambda resource: None)
 
     revision = "da985ba0987f70aaeb84a80f2851cfac8c697a7b"
     installer._download_hf_snapshot_cache(
@@ -310,6 +354,7 @@ def test_hf_snapshot_cache_forwards_allow_patterns(tmp_path, monkeypatch):
         captured.update(kwargs)
 
     monkeypatch.setattr(installer, "_hf_module", lambda: (None, snapshot_download))
+    monkeypatch.setattr(installer, "_hf_repo_total_bytes", lambda resource: None)
 
     installer._download_hf_snapshot_cache(
         {
@@ -396,6 +441,8 @@ def test_modelscope_cache_download_uses_returned_snapshot_directory(tmp_path, mo
     )
 
     installer = ModelInstaller(tmp_path)
+    # 新逻辑会尝试查询 ModelScope 仓库总字节；单元测试不允许真实网络请求
+    monkeypatch.setattr(installer, "_modelscope_repo_total_bytes", lambda resource: None)
     installer._download_modelscope_cache(
         {
             "kind": "modelscope_cache",
@@ -507,20 +554,20 @@ def test_cosyvoice_install_plan_provisions_service_environment():
     assert plan["environment"]["venv_dir"] == "services/cosyvoice-service/.venv"
     commands = plan["environment"]["setup_commands"]
     joined = " ".join(" ".join(command) for command in commands)
-    assert "models/cosyvoice/repo/requirements.txt" in joined
+    # 依赖清单改为过滤副本：torch/torchaudio 由安装器单独安装，pip 不再按
+    # 上游固定的 cu121 版本先下载一遍
+    assert "runtime/model-install-state/cosyvoice2-requirements.txt" in joined
+    assert "models/cosyvoice/repo/requirements.txt" not in joined
     assert "services/cosyvoice-service" in joined
     # CosyVoice upstream pins the older cu121 wheels; the portable Windows
-    # runtime must replace both binary packages with the matching cu128 pair.
+    # runtime installs the matching cu128 pair exactly once.
     assert any(
         "torch==2.11.0+cu128" in " ".join(command)
         and "torchaudio==2.11.0+cu128" in " ".join(command)
         and "download.pytorch.org/whl/cu128" in " ".join(command)
         for command in commands
     )
-    assert any(
-        "--no-deps" in " ".join(command) and "torch==2.11.0+cu128" in " ".join(command)
-        for command in commands
-    )
+    assert not any("--force-reinstall" in command for command in commands)
     # openai-whisper 需在隔离环境外构建并跳过依赖，避免缺 pkg_resources
     assert any(
         "openai-whisper==20231117" in command and "--no-build-isolation" in command
@@ -540,6 +587,71 @@ def test_cosyvoice_install_plan_provisions_service_environment():
     assert plan["installation_marker"].endswith("cosyvoice2.json")
 
 
+def test_cosyvoice_install_plan_installs_torch_only_once():
+    commands = MODEL_INSTALL_PLANS["cosyvoice2"]["environment"]["setup_commands"]
+
+    torch_commands = [
+        command
+        for command in commands
+        if any(arg.startswith(("torch==", "torchaudio==")) for arg in command)
+    ]
+    # cu128 torch/torchaudio 只在 requirements 之前安装一次，不再先装 cu121 再强装
+    assert len(torch_commands) == 1
+    torch_command = torch_commands[0]
+    assert "torch==2.11.0+cu128" in torch_command
+    assert "torchaudio==2.11.0+cu128" in torch_command
+    assert "https://download.pytorch.org/whl/cu128" in torch_command
+    assert not any("--force-reinstall" in command for command in commands)
+
+    requirements_commands = [command for command in commands if "-r" in command]
+    assert len(requirements_commands) == 1
+    assert requirements_commands[0][-1] == (
+        "runtime/model-install-state/cosyvoice2-requirements.txt"
+    )
+    assert commands.index(torch_commands[0]) < commands.index(requirements_commands[0])
+
+
+def test_cosyvoice_requirements_copy_skips_torch_but_keeps_other_dependencies(
+    tmp_path, monkeypatch
+):
+    installer = ModelInstaller(tmp_path)
+    source = tmp_path / "models/cosyvoice/repo/requirements.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text(
+        "--extra-index-url https://download.pytorch.org/whl/cu121\n"
+        "numpy==1.26.4\n"
+        "torch==2.3.1\n"
+        "torchaudio==2.3.1\n"
+        "openai-whisper==20231117\n",
+        encoding="utf-8",
+    )
+    executed: list[list[str]] = []
+    monkeypatch.setattr(
+        installer,
+        "_run_command",
+        lambda args, cwd, progress, env=None: executed.append(args),
+    )
+
+    installer._install_dependencies(
+        MODEL_INSTALL_PLANS["cosyvoice2"]["environment"],
+        tmp_path / "services/cosyvoice-service/.venv/Scripts/python.exe",
+        lambda event: None,
+    )
+
+    filtered = (
+        tmp_path / "runtime/model-install-state/cosyvoice2-requirements.txt"
+    ).read_text(encoding="utf-8")
+    assert "torch==2.3.1" not in filtered
+    assert "torchaudio" not in filtered
+    # 其余固定依赖必须完整保留，否则 CosyVoice 运行期会缺包
+    assert "numpy==1.26.4" in filtered
+    assert "openai-whisper==20231117" in filtered
+    assert any(
+        command[-1] == "runtime/model-install-state/cosyvoice2-requirements.txt"
+        for command in executed
+    )
+
+
 def test_installer_retries_dependencies_when_environment_is_incomplete(tmp_path, monkeypatch):
     from app.services.model_installer import ModelInstaller
 
@@ -547,6 +659,9 @@ def test_installer_retries_dependencies_when_environment_is_incomplete(tmp_path,
     venv_python = tmp_path / "services/cosyvoice-service/.venv/Scripts/python.exe"
     venv_python.parent.mkdir(parents=True)
     venv_python.write_bytes(b"python")
+    requirements = tmp_path / "models/cosyvoice/repo/requirements.txt"
+    requirements.parent.mkdir(parents=True)
+    requirements.write_text("torch==2.3.1\ntorchaudio==2.3.1\nnumpy==1.26.4\n", encoding="utf-8")
     executed: list[list[str]] = []
 
     monkeypatch.setattr(installer, "_ensure_source", lambda source, progress: None)
@@ -571,6 +686,9 @@ def test_repair_reruns_setup_even_when_receipt_exists(tmp_path, monkeypatch):
     venv_python = tmp_path / "services/cosyvoice-service/.venv/Scripts/python.exe"
     venv_python.parent.mkdir(parents=True)
     venv_python.write_bytes(b"python")
+    requirements = tmp_path / "models/cosyvoice/repo/requirements.txt"
+    requirements.parent.mkdir(parents=True)
+    requirements.write_text("torch==2.3.1\ntorchaudio==2.3.1\nnumpy==1.26.4\n", encoding="utf-8")
     marker = tmp_path / "runtime/model-install-state/cosyvoice2.json"
     marker.parent.mkdir(parents=True)
     marker.write_text("{}", encoding="utf-8")
@@ -619,9 +737,16 @@ def test_gptsovits_install_plan_provisions_ffmpeg_inside_its_virtual_environment
     resource = next(resource for resource in plan["resources"] if resource["kind"] == "ffmpeg_shared_zip")
 
     assert resource["target"] == "services/gptsovits-service/.venv/ffmpeg"
-    assert resource["url"] == "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/assets/561416198"
-    assert resource["sha256"] == "0968af68d5b2009c62bf726d6a9530c234bd3e158102823a8e7ee7f799257460"
-    assert resource["package_glob"] == "ffmpeg-*-win64-lgpl-shared"
+    # BtbN/FFmpeg-Builds 已迁移为 FFmpeg-Builds/FFmpeg-Builds；原来的 GitHub
+    # API asset 链接会返回 404，这里固定到 monthly autobuild 的发布页下载地址。
+    assert resource["url"] == (
+        "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/"
+        "autobuild-2026-10-31-12-59/"
+        "ffmpeg-n8.1.3-27-g8dca1586f4-win64-lgpl-shared-8.1.zip"
+    )
+    assert resource["sha256"] == "5cef7bc48e513f3cee7c881e8b2999d835541edb1846c3e89443a67f8f8556ab"
+    assert resource["package_glob"] == "ffmpeg-*-win64-lgpl-shared-*"
+    assert resource["cache_path"].endswith("ffmpeg-n8.1-win64-lgpl-shared-20261031.zip")
 
 
 
@@ -645,6 +770,12 @@ def test_install_request_operates_only_on_selected_model(tmp_path, monkeypatch):
         "_run_command",
         lambda args, cwd, progress, env=None: executed_commands.append((args, env)),
     )
+    # qwen3 现在带一条 hf_snapshot_cache 权重资源；单测不允许真下载
+    monkeypatch.setattr(
+        installer,
+        "_download_hf_snapshot_cache",
+        lambda resource, progress: recorded_steps.append(("weights", resource["repo_id"])),
+    )
 
     fake_model = {
         "id": "qwen3_asr_0_6b",
@@ -658,8 +789,10 @@ def test_install_request_operates_only_on_selected_model(tmp_path, monkeypatch):
     assert any(ev.step == "environment" and ev.message == "准备 Python 环境" for ev in events)
     assert any(ev.step == "dependencies" and ev.message == "安装官方依赖" for ev in events)
     assert any(ev.step == "done" and ev.message == "安装完成" for ev in events)
-    assert len(recorded_steps) == 1
+    assert len(recorded_steps) == 2
     assert recorded_steps[0] == ("source", "https://github.com/QwenLM/Qwen3-ASR.git")
+    # 只处理所选模型的清单：qwen3 的权重资源来自它自己的计划
+    assert recorded_steps[1] == ("weights", "Qwen/Qwen3-ASR-0.6B")
     marker = tmp_path / "runtime/model-install-state/qwen3_asr_0_6b.json"
     assert marker.is_file()
     assert marker.read_text(encoding="utf-8").find('"model_id": "qwen3_asr_0_6b"') >= 0
@@ -685,6 +818,14 @@ def test_mirror_setting_is_process_scoped_and_does_not_mutate_persistent_environ
 
     monkeypatch.setattr(installer, "_run_command", fake_run_command)
 
+    # 开启镜像时 qwen3 会先尝试 ModelScope；这里让 MS 立即失败以便同时
+    # 覆盖“回退 HF”分支，HF 下载本身用空实现避免真实网络。
+    def fail_modelscope(request, timeout=60.0):
+        raise OSError("modelscope 不可用（测试）")
+
+    monkeypatch.setattr(installer, "_modelscope_open", fail_modelscope)
+    monkeypatch.setattr(installer, "_download_hf_snapshot_cache", lambda resource, progress: None)
+
     fake_model = {
         "id": "qwen3_asr_0_6b",
         "required_paths": [],
@@ -699,6 +840,197 @@ def test_mirror_setting_is_process_scoped_and_does_not_mutate_persistent_environ
 
     assert passed_env.get("HF_ENDPOINT") == "https://custom-mirror.example.com"
     assert os.environ.get("HF_ENDPOINT") == original_hf_endpoint
+
+
+def test_install_dependencies_injects_pip_index_url(tmp_path, monkeypatch):
+    from app.services.model_source import ModelSourceConfig
+
+    monkeypatch.delenv("PIP_INDEX_URL", raising=False)
+    monkeypatch.setattr("app.services.model_installer.probe_indexes", lambda _: [])
+    installer = ModelInstaller(tmp_path)
+    installer._source_config = ModelSourceConfig.from_mapping(
+        {"modelscope_enabled": True, "pip_mirror_enabled": True}
+    )
+
+    executed = []
+    monkeypatch.setattr(
+        installer,
+        "_run_command",
+        lambda args, cwd, progress, env=None: executed.append((args, env)),
+    )
+
+    env_config = {
+        "venv_dir": "services/pip-mirror-test/.venv",
+        "setup_commands": [["{python}", "-m", "pip", "install", "numpy"]],
+    }
+    python_exe = tmp_path / "services/pip-mirror-test/.venv/Scripts/python.exe"
+    installer._install_dependencies(env_config, python_exe, lambda event: None)
+
+    assert len(executed) == 1
+    args, env = executed[0]
+    assert env["PIP_INDEX_URL"] == "https://mirrors.aliyun.com/pypi/simple/"
+    assert env["HF_ENDPOINT"] == "https://hf-mirror.com"
+    # 只注入环境变量，不往 setup_commands 里追加 --index-url
+    assert args == [str(python_exe), "-m", "pip", "install", "numpy"]
+    assert not any("--index-url" in arg for arg in args)
+
+
+def test_pip_install_retries_ranked_sources_without_rerouting_explicit_indexes(tmp_path, monkeypatch):
+    from app.services.model_source import ModelSourceConfig, pip_index_presets
+
+    first, second = [preset["url"] for preset in pip_index_presets()[:2]]
+    installer = ModelInstaller(tmp_path)
+    installer._source_config = ModelSourceConfig.from_mapping(
+        {"pip_mirror_enabled": True, "pip_index_url": first}
+    )
+    monkeypatch.setattr(installer, "_ordered_pip_indexes", lambda *_: [first, second])
+    executed = []
+
+    def run(args, cwd, progress, env=None):
+        executed.append((args, env.get("PIP_INDEX_URL")))
+        if env.get("PIP_INDEX_URL") == first:
+            raise ModelInstallError("mirror fetch failed")
+
+    monkeypatch.setattr(installer, "_run_command", run)
+    command = ["python", "-m", "pip", "install", "numpy"]
+    installer._run_pip_command(command, {}, lambda _: None)
+    assert executed == [(command, first), (command, second)]
+
+    executed.clear()
+    pinned = [*command, "--index-url=https://download.pytorch.org/whl/cu128"]
+    installer._run_pip_command(pinned, {}, lambda _: None)
+    assert executed == [(pinned, None)]
+
+
+def test_install_dependencies_keeps_pip_mirror_with_legacy_mirror_argument(tmp_path, monkeypatch):
+    monkeypatch.delenv("PIP_INDEX_URL", raising=False)
+    installer = ModelInstaller(tmp_path)
+    installer._source_config = installer._resolve_source_config(
+        "https://custom-mirror.example.com", None
+    )
+
+    executed = []
+    monkeypatch.setattr(
+        installer,
+        "_run_command",
+        lambda args, cwd, progress, env=None: executed.append(env),
+    )
+
+    installer._install_dependencies(
+        {
+            "venv_dir": "services/pip-mirror-test/.venv",
+            "setup_commands": [["{python}", "-m", "pip", "--version"]],
+        },
+        tmp_path / "python.exe",
+        lambda event: None,
+    )
+
+    assert executed[0]["HF_ENDPOINT"] == "https://custom-mirror.example.com"
+    assert executed[0]["PIP_INDEX_URL"] == "https://mirrors.aliyun.com/pypi/simple/"
+
+
+def test_install_dependencies_keeps_pip_mirror_when_modelscope_is_off(tmp_path, monkeypatch):
+    """只关模型镜像时 pip 镜像仍然生效（两个开关互不影响）。"""
+
+    from app.services.model_source import ModelSourceConfig
+
+    monkeypatch.delenv("PIP_INDEX_URL", raising=False)
+    installer = ModelInstaller(tmp_path)
+    installer._source_config = ModelSourceConfig.from_mapping(
+        {"modelscope_enabled": False, "pip_mirror_enabled": True}
+    )
+
+    executed = []
+    monkeypatch.setattr(
+        installer,
+        "_run_command",
+        lambda args, cwd, progress, env=None: executed.append(env),
+    )
+    installer._install_dependencies(
+        {
+            "venv_dir": "services/pip-mirror-test/.venv",
+            "setup_commands": [["{python}", "-m", "pip", "--version"]],
+        },
+        tmp_path / "python.exe",
+        lambda event: None,
+    )
+
+    assert executed[0]["PIP_INDEX_URL"] == "https://mirrors.aliyun.com/pypi/simple/"
+    assert "HF_ENDPOINT" not in executed[0]
+    assert "MODELSCOPE_DOMAIN" not in executed[0]
+
+
+def test_install_dependencies_keeps_modelscope_when_pip_mirror_is_off(tmp_path, monkeypatch):
+    """只关 pip 镜像时模型镜像仍然生效，且不注入 PIP_INDEX_URL。"""
+
+    from app.services.model_source import ModelSourceConfig
+
+    monkeypatch.delenv("PIP_INDEX_URL", raising=False)
+    installer = ModelInstaller(tmp_path)
+    installer._source_config = ModelSourceConfig.from_mapping(
+        {"modelscope_enabled": True, "pip_mirror_enabled": False}
+    )
+
+    executed = []
+    monkeypatch.setattr(
+        installer,
+        "_run_command",
+        lambda args, cwd, progress, env=None: executed.append(env),
+    )
+    installer._install_dependencies(
+        {
+            "venv_dir": "services/pip-mirror-test/.venv",
+            "setup_commands": [["{python}", "-m", "pip", "--version"]],
+        },
+        tmp_path / "python.exe",
+        lambda event: None,
+    )
+
+    assert executed[0]["HF_ENDPOINT"] == "https://hf-mirror.com"
+    assert executed[0]["MODELSCOPE_DOMAIN"] == "www.modelscope.cn"
+    assert "PIP_INDEX_URL" not in executed[0]
+
+
+def test_modelscope_channel_follows_modelscope_switch(tmp_path):
+    """modelscope_enabled=false 时权重通道禁用，映射返回 None。"""
+
+    from app.services.model_source import ModelSourceConfig
+
+    installer = ModelInstaller(tmp_path)
+    resource = {"modelscope": {"repo_id": "iic/SenseVoiceSmall", "revision": "master"}}
+
+    installer._source_config = ModelSourceConfig.from_mapping({"modelscope_enabled": False})
+    assert installer._modelscope_mapping(resource) is None
+
+    installer._source_config = ModelSourceConfig.from_mapping({"modelscope_enabled": True})
+    mapping = installer._modelscope_mapping(resource)
+    assert mapping is not None
+    assert mapping["repo_id"] == "iic/SenseVoiceSmall"
+    assert installer._modelscope_base_url() == "https://www.modelscope.cn"
+
+
+def test_install_dependencies_omits_pip_index_url_when_disabled(tmp_path, monkeypatch):
+    monkeypatch.delenv("PIP_INDEX_URL", raising=False)
+    installer = ModelInstaller(tmp_path)
+
+    executed = []
+    monkeypatch.setattr(
+        installer,
+        "_run_command",
+        lambda args, cwd, progress, env=None: executed.append(env),
+    )
+
+    installer._install_dependencies(
+        {
+            "venv_dir": "services/pip-mirror-test/.venv",
+            "setup_commands": [["{python}", "-m", "pip", "--version"]],
+        },
+        tmp_path / "python.exe",
+        lambda event: None,
+    )
+
+    assert executed
+    assert "PIP_INDEX_URL" not in executed[0]
 
 
 def test_status_distinguishes_repository_readiness_from_runtime_weight_readiness(tmp_path):
@@ -879,3 +1211,250 @@ def test_platform_managed_install_job_does_not_prefetch_weights(tmp_path):
 
     assert final["state"] == "succeeded"
     assert prefetched == []
+
+
+def test_upstream_managed_prefetch_reports_written_bytes(tmp_path):
+    import asyncio
+    import threading
+
+    observed: list[str] = []
+    progress_seen: list[dict] = []
+
+    async def prefetch(model_id: str) -> None:
+        target = tmp_path / "models/qwen-test/weights.bin"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        for _ in range(5):
+            with target.open("ab") as handle:
+                handle.write(b"x" * (1024 * 1024))
+            await asyncio.sleep(0.8)
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    manager = ModelInstallManager(
+        tmp_path,
+        [
+            {
+                "id": "qwen_test",
+                "required_paths": ["models/qwen-test/repo"],
+                "runtime_weight_policy": "upstream_managed",
+                "runtime": {"cwd": "models/qwen-test/repo"},
+            }
+        ],
+        prefetch=prefetch,
+    )
+    manager._installer.run = lambda *args, **kwargs: None  # type: ignore[assignment]
+    try:
+        job = manager.start("qwen_test", "download", main_loop=loop)
+        deadline = time.monotonic() + 30
+        final = job
+        while time.monotonic() < deadline:
+            final = manager.get(job["id"])
+            message = final.get("message") or ""
+            if message and message not in observed:
+                observed.append(message)
+            job_progress = final.get("progress") or {}
+            if job_progress.get("transferred_bytes"):
+                progress_seen.append(dict(job_progress))
+            if final["state"] in {"succeeded", "failed"}:
+                break
+            time.sleep(0.02)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+
+    assert final["state"] == "succeeded"
+    assert any("已写入" in message for message in observed), observed
+    assert any("官方权重预取完成" in line for line in final["logs"]), final["logs"]
+    assert progress_seen, final["progress"]
+    assert all(item["total_bytes"] is None for item in progress_seen), progress_seen
+    assert final["progress"] == {
+        "fraction": 1.0,
+        "message": "模型资源已准备完成",
+        "transferred_bytes": None,
+        "total_bytes": None,
+        "bytes_per_second": None,
+        "eta_seconds": None,
+    }
+
+
+def test_all_ffmpeg_shared_zip_resources_use_fixed_release_url():
+    for plan in MODEL_INSTALL_PLANS.values():
+        for resource in plan.get("resources", []):
+            if resource["kind"] != "ffmpeg_shared_zip":
+                continue
+            # GitHub API 的 asset 链接会随 release 清理而失效，必须固定到发布页 URL
+            assert "api.github.com" not in resource["url"]
+            assert "/releases/download/" in resource["url"]
+
+
+def test_ensure_source_uses_shallow_clone_then_pins_revision(tmp_path, monkeypatch):
+    installer = ModelInstaller(tmp_path)
+    revision = "a" * 40
+    commands: list[list[str]] = []
+
+    def fake_run_git_command(args, progress, *, label=None, timeout=None, parse_progress=False):
+        commands.append(list(args))
+        if args[0] == "git" and args[1] == "clone":
+            staging = Path(args[-1])
+            staging.mkdir(parents=True)
+            (staging / ".git").mkdir()
+
+    monkeypatch.setattr(installer, "_run_git_command", fake_run_git_command)
+
+    installer._ensure_source(
+        {
+            "url": "https://github.com/example/demo.git",
+            "target": "models/demo/repo",
+            "revision": revision,
+        },
+        lambda event: None,
+    )
+
+    clone = commands[0]
+    assert clone[:6] == ["git", "clone", "--depth", "1", "--no-tags", "--single-branch"]
+    assert "--progress" in clone
+    assert clone[-1] != str(tmp_path / "models/demo/repo"), "克隆应先落到 staging 目录"
+
+    staging = Path(clone[-1])
+    fetch = commands[1]
+    assert fetch[:3] == ["git", "-C", str(staging)]
+    assert fetch[3:6] == ["fetch", "--depth", "1"]
+    assert fetch[-1] == revision
+    checkout = commands[2]
+    assert checkout[:3] == ["git", "-C", str(staging)]
+    assert checkout[3:5] == ["checkout", "--detach"]
+    assert checkout[-1] == revision
+
+    # staging 原子替换为最终目录，且安装结束不留临时目录
+    assert (tmp_path / "models/demo/repo/.git").is_dir()
+    assert not (tmp_path / "models/demo/repo").is_symlink()
+    leftovers = [
+        path
+        for path in (tmp_path / "models/demo").iterdir()
+        if path.name != "repo"
+    ]
+    assert leftovers == []
+
+
+def test_ensure_source_falls_back_to_full_clone_when_shallow_checkout_fails(
+    tmp_path, monkeypatch
+):
+    installer = ModelInstaller(tmp_path)
+    revision = "b" * 40
+    clones: list[list[str]] = []
+    checkouts = 0
+    messages: list[str] = []
+
+    def fake_run_git_command(args, progress, *, label=None, timeout=None, parse_progress=False):
+        nonlocal checkouts
+        if args[0] == "git" and args[1] == "clone":
+            clones.append(list(args))
+            staging = Path(args[-1])
+            staging.mkdir(parents=True)
+            (staging / ".git").mkdir()
+            return
+        if "checkout" in args:
+            checkouts += 1
+            if checkouts == 1:
+                raise ModelInstallError("浅克隆不包含目标提交")
+
+    monkeypatch.setattr(installer, "_run_git_command", fake_run_git_command)
+
+    installer._ensure_source(
+        {
+            "url": "https://github.com/example/demo.git",
+            "target": "models/demo/repo",
+            "revision": revision,
+        },
+        lambda event: messages.append(event.message),
+    )
+
+    assert len(clones) == 2
+    assert "--depth" in clones[0]
+    assert "--depth" not in clones[1]
+    assert "--progress" in clones[1]
+
+def test_upstream_managed_prefetch_stall_reports_timeout(tmp_path, monkeypatch):
+    """R-46：provider 连上了但完全不下载时，任务必须判失败而不是无限挂起。"""
+
+    import asyncio
+    import threading
+
+    from app.services import model_installer as installer_module
+
+    monkeypatch.setattr(installer_module, "PREFETCH_STALL_TIMEOUT_SECONDS", 0.5)
+
+    async def prefetch(model_id: str) -> None:
+        while True:
+            await asyncio.sleep(0.2)
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    manager = ModelInstallManager(
+        tmp_path,
+        [
+            {
+                "id": "qwen_test",
+                "required_paths": ["models/qwen-test/repo"],
+                "runtime_weight_policy": "upstream_managed",
+            }
+        ],
+        prefetch=prefetch,
+    )
+    manager._installer.run = lambda *args, **kwargs: None  # type: ignore[assignment]
+    try:
+        job = manager.start("qwen_test", "download", main_loop=loop)
+        deadline = time.monotonic() + 20
+        final = job
+        while time.monotonic() < deadline:
+            final = manager.get(job["id"])
+            if final["state"] in {"succeeded", "failed"}:
+                break
+            time.sleep(0.05)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+    assert final["state"] == "failed"
+    assert "停滞" in final["message"]
+    assert "续传" in final["message"]
+
+
+def test_run_job_reports_fallback_message_when_exception_is_blank(tmp_path):
+    """R-46：httpx.ReadTimeout 的 str() 是空串，失败任务不能因此没有原因。"""
+
+    import asyncio
+    import threading
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    manager = ModelInstallManager(
+        tmp_path,
+        [
+            {
+                "id": "blank_test",
+                "required_paths": ["models/blank-test/repo"],
+                "runtime_weight_policy": "platform_managed",
+            }
+        ],
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError()
+
+    manager._installer.run = boom  # type: ignore[assignment]
+    try:
+        job = manager.start("blank_test", "download", main_loop=loop)
+        deadline = time.monotonic() + 10
+        final = job
+        while time.monotonic() < deadline:
+            final = manager.get(job["id"])
+            if final["state"] in {"succeeded", "failed"}:
+                break
+            time.sleep(0.02)
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+
+    assert final["state"] == "failed"
+    assert final["message"] == "任务失败（RuntimeError）"
+    assert final["error"] == "任务失败（RuntimeError）"

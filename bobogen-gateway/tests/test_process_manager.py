@@ -638,3 +638,70 @@ def test_start_fails_fast_when_spawned_process_exits_before_health():
     assert launched == ["dead-provider"]
     assert manager._processes == {}
     assert manager.get_state(provider.provider_id).status == "failed"
+
+
+def test_list_states_refreshed_probes_providers_concurrently():
+    import time
+
+    from app.core.state import ProviderRuntimeState
+    from app.services.process_manager import ProcessManager
+
+    providers = {}
+    for index in range(8):
+        provider = _make_idempotency_provider(f"concurrent-{index}", port=5290 + index)
+        providers[provider.provider_id] = provider
+
+    manager = ProcessManager(providers)
+    for provider_id in providers:
+        manager._states[provider_id] = ProviderRuntimeState(
+            provider_id=provider_id,
+            status="stopped",
+            pid=None,
+            port=providers[provider_id].network.port,
+        )
+
+    async def slow_healthcheck(provider_id):
+        # 模拟未运行 Provider 在 Windows 上被防火墙拖慢的单次探活
+        await asyncio.sleep(0.05)
+        return False
+
+    manager.healthcheck = slow_healthcheck
+
+    started = time.perf_counter()
+    states = asyncio.run(manager.list_states_refreshed())
+    elapsed = time.perf_counter() - started
+
+    assert len(states) == 8
+    assert {state.provider_id for state in states} == set(providers)
+    # 串行需要 8 * 0.05 = 0.4s，并发应显著低于该值
+    assert elapsed < 0.25
+
+def test_sanitize_no_proxy_strips_ipv6_literal_entries():
+    """代理软件写入的 [::1] 会让 httpx 解析失败，必须从 Provider env 中剔除。"""
+
+    from app.services.process_manager import _sanitize_no_proxy
+
+    assert (
+        _sanitize_no_proxy("localhost,127.0.0.1,::1,.npmmirror.com,.local,[::1]")
+        == "localhost,127.0.0.1,::1,.npmmirror.com,.local"
+    )
+    assert _sanitize_no_proxy("[::1]") == ""
+    assert _sanitize_no_proxy("") == ""
+
+
+def test_sanitize_proxy_environment_rewrites_both_case_variants():
+    """Windows 环境变量大小写不敏感，两种写法都要清洗。"""
+
+    from app.services.process_manager import _sanitize_proxy_environment
+
+    env = {
+        "NO_PROXY": "localhost,[::1]",
+        "no_proxy": "[::1]",
+        "HTTP_PROXY": "http://127.0.0.1:7890",
+    }
+
+    _sanitize_proxy_environment(env)
+
+    assert env["NO_PROXY"] == "localhost"
+    assert env["no_proxy"] == ""
+    assert env["HTTP_PROXY"] == "http://127.0.0.1:7890"

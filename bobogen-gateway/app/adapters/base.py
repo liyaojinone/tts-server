@@ -10,6 +10,56 @@ from app.schemas.voice import VoiceResponse, VoicesResponse
 from app.services.audio_service import AudioResult
 
 
+def raise_provider_request_error(response, provider, path: str) -> None:
+    """把上游错误响应转成携带真实原因与状态码的 ProviderRequestError。
+
+    adapter 里直接 raise_for_status() 会丢掉上游响应体，网关只能回 500。
+    这里优先读取 provider 统一错误信封的 error.message / error.code / error.details，
+    其次读取 FastAPI/detail 字段，最后退回原始响应体文本；
+    4xx 原样透传（调用参数问题），5xx 统一映射为 502（上游不可用）。
+    """
+
+    upstream_body = (response.text or "").strip()
+    upstream_status = response.status_code
+    payload = None
+    try:
+        payload = response.json()
+    except (TypeError, ValueError):
+        payload = None
+    message = ""
+    provider_error_code = None
+    provider_details: dict = {}
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict):
+            message = str(error.get("message") or "").strip()
+            provider_error_code = error.get("code")
+            if isinstance(error.get("details"), dict):
+                provider_details = error["details"]
+        if not message:
+            detail = payload.get("detail")
+            if isinstance(detail, str):
+                message = detail.strip()
+            elif isinstance(detail, dict):
+                message = str(detail.get("message") or "").strip()
+        if not message and isinstance(payload.get("message"), str):
+            message = payload["message"].strip()
+    if not message:
+        message = upstream_body[:400] or "无响应体"
+    raise ProviderRequestError(
+        f"模型服务请求失败 HTTP {upstream_status}: {message}",
+        details={
+            "provider_id": getattr(provider, "provider_id", None),
+            "upstream_status": upstream_status,
+            "upstream_body": upstream_body[:800],
+            "upstream_path": path,
+            "provider_error_code": provider_error_code,
+            "provider_details": provider_details,
+        },
+        status_code=upstream_status if upstream_status < 500 else 502,
+    )
+
+
 @dataclass
 class MappedRequest:
     path: str
@@ -125,7 +175,8 @@ class BaseProviderAdapter:
                 "emotion": emotion,
             }
             response = await client.post("/v1/clone", files=files, data=data)
-            response.raise_for_status()
+            if response.status_code >= 400:
+                raise_provider_request_error(response, provider, "/v1/clone")
         return response.json()
 
     async def design(

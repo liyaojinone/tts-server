@@ -11,8 +11,8 @@ def test_models_endpoint_lists_tts_models_from_existing_providers():
 
     assert response.status_code == 200
     models = response.json()["models"]
-    f5 = next(model for model in models if model["id"] == "f5_tts")
-    assert f5["provider_id"] == "f5_tts"
+    f5 = next(model for model in models if model["id"] == "gpt_sovits_v2pro")
+    assert f5["provider_id"] == "gpt_sovits_v2pro"
     assert f5["tasks"] == ["tts.speech"]
     assert "audio/wav" in f5["outputs"]
     assert f5["enabled"] is True
@@ -34,11 +34,11 @@ def test_model_detail_does_not_declare_placeholder_voices():
     app = create_app()
     client = TestClient(app)
 
-    response = client.get("/v1/models/f5_tts")
+    response = client.get("/v1/models/gpt_sovits_v2pro")
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["id"] == "f5_tts"
+    assert payload["id"] == "gpt_sovits_v2pro"
     assert payload["tasks"] == ["tts.speech"]
     # 零样本克隆模型没有内置说话人：音色必须来自 /v1/clone，不能声明占位音色。
     assert payload["voices"] == []
@@ -56,7 +56,7 @@ def test_zero_shot_tts_models_declare_no_placeholder_voices():
     client = TestClient(app)
 
     retired_ids = {"index-default", "f5-default", "default", "clone", "voxcpm2-default"}
-    for model_id in ("index_tts_2", "cosyvoice2", "f5_tts", "gpt_sovits_v2pro", "voxcpm2"):
+    for model_id in ("index_tts_2", "cosyvoice2", "gpt_sovits_v2pro", "voxcpm2"):
         response = client.get(f"/v1/models/{model_id}")
         assert response.status_code == 200, model_id
         payload = response.json()
@@ -139,7 +139,7 @@ def test_tts_models_declare_only_reachable_controls():
     assert index_tts_controls["volume"]["supported"] is True
 
     # CosyVoice2 / F5-TTS / GPT-SoVITS 只把 speed 传进推理，pitch/volume 没人读
-    for model_id in ("cosyvoice2", "f5_tts", "gpt_sovits_v2pro"):
+    for model_id in ("cosyvoice2", "gpt_sovits_v2pro"):
         controls = controls_of(model_id)
         assert controls["speed"]["supported"] is True
         assert controls["pitch"] == {"supported": False}
@@ -161,7 +161,7 @@ def test_tts_instruction_declared_only_where_handler_reads_it():
     assert client.get("/v1/models/index_tts_2").json()["capabilities"]["instruction"] is True
     assert client.get("/v1/models/voxcpm2").json()["capabilities"]["instruction"] is True
     # CosyVoice / F5 / GPT-SoVITS 的 handler 不读 instruction，声明了就是假入口
-    for model_id in ("cosyvoice2", "f5_tts", "gpt_sovits_v2pro"):
+    for model_id in ("cosyvoice2", "gpt_sovits_v2pro"):
         response = client.get(f"/v1/models/{model_id}")
         assert response.json()["capabilities"]["instruction"] is False
 
@@ -338,7 +338,7 @@ def test_tts_model_detail_describes_dynamic_parameters():
     app = create_app()
     client = TestClient(app)
 
-    response = client.get("/v1/models/f5_tts")
+    response = client.get("/v1/models/gpt_sovits_v2pro")
 
     assert response.status_code == 200
     payload = response.json()
@@ -378,13 +378,13 @@ def test_generate_tts_speech_json_calls_adapter_generate():
             )
 
     manager.ensure_started = fake_ensure_started
-    registry._adapters["f5_tts"] = StubAdapter()
+    registry._adapters["gpt_sovits_v2pro"] = StubAdapter()
 
     client = TestClient(app)
     response = client.post(
         "/v1/generate",
         json={
-            "model": "f5_tts",
+            "model": "gpt_sovits_v2pro",
             "task": "tts.speech",
             "input": {"text": "你好", "voice": "f5-default", "language": "zh"},
             "parameters": {"reference_audio": {"kind": "path", "path": "E:/AiModel/tts/ref.wav"}},
@@ -394,11 +394,11 @@ def test_generate_tts_speech_json_calls_adapter_generate():
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("audio/wav")
-    assert response.headers["x-provider-id"] == "f5_tts"
-    assert response.headers["x-model-id"] == "f5_tts"
+    assert response.headers["x-provider-id"] == "gpt_sovits_v2pro"
+    assert response.headers["x-model-id"] == "gpt_sovits_v2pro"
     assert response.headers["x-task"] == "tts.speech"
-    assert calls["started"] == ["f5_tts"]
-    assert calls["generated"] == [("f5_tts", "tts.speech", "你好")]
+    assert calls["started"] == ["gpt_sovits_v2pro"]
+    assert calls["generated"] == [("gpt_sovits_v2pro", "tts.speech", "你好")]
 
 
 def test_generate_can_return_json_result_from_adapter():
@@ -426,13 +426,13 @@ def test_generate_can_return_json_result_from_adapter():
             )
 
     manager.ensure_started = fake_ensure_started
-    registry._adapters["f5_tts"] = StubAdapter()
+    registry._adapters["gpt_sovits_v2pro"] = StubAdapter()
 
     client = TestClient(app)
     response = client.post(
         "/v1/generate",
         json={
-            "model": "f5_tts",
+            "model": "gpt_sovits_v2pro",
             "task": "tts.speech",
             "input": {"text": "ignored", "voice": "f5-default", "language": "zh"},
             "parameters": {},
@@ -442,7 +442,7 @@ def test_generate_can_return_json_result_from_adapter():
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/json")
-    assert response.headers["x-provider-id"] == "f5_tts"
+    assert response.headers["x-provider-id"] == "gpt_sovits_v2pro"
     assert response.json()["text"] == "你好，世界。"
 
 
@@ -557,14 +557,14 @@ def test_generate_multipart_upload_resolves_file_inputs_to_temp_paths():
             return AudioResult(content=b"RIFF", content_type="audio/wav")
 
     manager.ensure_started = fake_ensure_started
-    registry._adapters["f5_tts"] = StubAdapter()
+    registry._adapters["gpt_sovits_v2pro"] = StubAdapter()
 
     client = TestClient(app)
     response = client.post(
         "/v1/generate",
         data={
             "request": """{
-                "model": "f5_tts",
+                "model": "gpt_sovits_v2pro",
                 "task": "tts.speech",
                 "input": {"text": "你好", "voice": "f5-default"},
                 "parameters": {"reference_audio": {"kind": "upload", "field": "ref_audio"}},
@@ -784,6 +784,51 @@ def test_generate_audio_diarize_multipart_upload_resolves_input_audio_to_temp_pa
     assert not Path(seen["path"]).exists()
 
 
+def test_generate_maps_provider_business_error_to_400_with_reason():
+    from app.core.exceptions import ProviderRequestError
+    from app.main import create_app
+
+    app = create_app()
+    manager = app.state.process_manager
+    registry = app.state.provider_registry
+
+    async def fake_ensure_started(provider_id):
+        return manager.get_state(provider_id)
+
+    class StubAdapter:
+        provider_type = "stub"
+
+        async def generate(self, provider, request):
+            # 模拟 CAM++ 服务把短音频业务错误映射成 400 后的 adapter 行为
+            raise ProviderRequestError(
+                "模型服务请求失败 HTTP 400: 音频过短：说话人分离至少需要约 5 秒有效音频，请更换更长的片段后重试。",
+                details={"upstream_status": 400, "upstream_path": "/v1/diarize"},
+                status_code=400,
+            )
+
+    manager.ensure_started = fake_ensure_started
+    registry._adapters["campplus_speaker_diarization"] = StubAdapter()
+
+    client = TestClient(app)
+    response = client.post(
+        "/v1/generate",
+        json={
+            "model": "campplus_speaker_diarization",
+            "task": "audio.diarize",
+            "input": {
+                "audio": {"kind": "data_uri", "data": "data:audio/wav;base64,UklGRg=="},
+            },
+            "output": {"format": "json"},
+        },
+    )
+
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["error"]["code"] == "PROVIDER_REQUEST_FAILED"
+    assert "音频过短" in payload["error"]["message"]
+    assert payload["error"]["details"]["upstream_status"] == 400
+
+
 def test_generate_json_data_uri_resolves_file_inputs_to_temp_paths():
     from pathlib import Path
 
@@ -810,13 +855,13 @@ def test_generate_json_data_uri_resolves_file_inputs_to_temp_paths():
             return AudioResult(content=b"RIFF", content_type="audio/wav")
 
     manager.ensure_started = fake_ensure_started
-    registry._adapters["f5_tts"] = StubAdapter()
+    registry._adapters["gpt_sovits_v2pro"] = StubAdapter()
 
     client = TestClient(app)
     response = client.post(
         "/v1/generate",
         json={
-            "model": "f5_tts",
+            "model": "gpt_sovits_v2pro",
             "task": "tts.speech",
             "input": {"text": "你好", "voice": "f5-default"},
             "parameters": {"reference_audio": {"kind": "data_uri", "data": "data:audio/wav;base64,UklGRg=="}},
@@ -852,13 +897,13 @@ def test_generate_logs_sanitized_request_without_data_uri(caplog):
             return AudioResult(content=b"RIFF", content_type="audio/wav")
 
     manager.ensure_started = fake_ensure_started
-    registry._adapters["f5_tts"] = StubAdapter()
+    registry._adapters["gpt_sovits_v2pro"] = StubAdapter()
 
     client = TestClient(app)
     response = client.post(
         "/v1/generate",
         json={
-            "model": "f5_tts",
+            "model": "gpt_sovits_v2pro",
             "task": "tts.speech",
             "input": {"text": "你好", "voice": "f5-default"},
             "parameters": {"reference_audio": {"kind": "data_uri", "data": "data:audio/wav;base64,UklGRg=="}},
@@ -868,7 +913,7 @@ def test_generate_logs_sanitized_request_without_data_uri(caplog):
 
     assert response.status_code == 200
     messages = "\n".join(record.getMessage() for record in caplog.records)
-    assert "f5_tts" in messages
+    assert "gpt_sovits_v2pro" in messages
     assert "tts.speech" in messages
     assert "data_uri" in messages
     assert "UklGRg==" not in messages
@@ -934,7 +979,7 @@ def test_generate_unsupported_task_returns_stable_error_payload():
     response = client.post(
         "/v1/generate",
         json={
-            "model": "f5_tts",
+            "model": "gpt_sovits_v2pro",
             "task": "audio.generate",
             "input": {"prompt": "cinematic hit"},
         },
@@ -962,11 +1007,11 @@ def test_legacy_synthesize_endpoint_remains_available():
             return AudioResult(content=b"RIFF", content_type="audio/wav")
 
     manager.ensure_started = fake_ensure_started
-    registry._adapters["f5_tts"] = StubAdapter()
+    registry._adapters["gpt_sovits_v2pro"] = StubAdapter()
 
     client = TestClient(app)
     response = client.post(
-        "/f5_tts/v1/synthesize",
+        "/gpt_sovits_v2pro/v1/synthesize",
         json={"text": "你好", "voice_id": "f5-default", "parameters": {}, "output": {"format": "wav"}},
     )
 

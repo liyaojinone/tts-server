@@ -43,6 +43,8 @@ $env:INDEXTTS_OUTPUT_DIR = $outputDir
 # 避免写入用户级 HF/ModelScope 缓存，保证整目录拷贝后仍可运行
 $env:HF_HOME = Join-Path $cacheRoot "hf-home"
 $env:HUGGINGFACE_HUB_CACHE = Join-Path $env:HF_HOME "hub"
+# indextts 在 import 时会覆盖 HF_HUB_CACHE；这里同步设置，handler 再在 import 前固定一次。
+$env:HF_HUB_CACHE = $env:HUGGINGFACE_HUB_CACHE
 $env:MODELSCOPE_CACHE = Join-Path $cacheRoot "modelscope-cache"
 $env:MODELSCOPE_CACHE_HOME = $env:MODELSCOPE_CACHE
 $env:TORCH_HOME = Join-Path $cacheRoot "torch-cache"

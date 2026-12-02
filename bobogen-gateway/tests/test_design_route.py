@@ -54,7 +54,7 @@ def test_design_route_rejects_provider_without_design_capability():
     client = _build_client(design_enabled=False)
 
     response = client.post(
-        "/f5_tts/v1/design",
+        "/gpt_sovits_v2pro/v1/design",
         json={"name": "x", "instruction": "任意描述"},
     )
 
@@ -80,5 +80,5 @@ def test_only_voxcpm_declares_design_capability():
 
     by_id = {model["id"]: model for model in models}
     assert by_id["voxcpm2"]["capabilities"]["design"] is True
-    for model_id in ("index_tts_2", "cosyvoice2", "f5_tts", "gpt_sovits_v2pro"):
+    for model_id in ("index_tts_2", "cosyvoice2", "gpt_sovits_v2pro"):
         assert by_id[model_id]["capabilities"].get("design") is False

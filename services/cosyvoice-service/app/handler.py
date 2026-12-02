@@ -22,6 +22,7 @@ class CosyVoiceHandler:
         self.test_mode = test_mode
         self.sft_model = None
         self.zero_shot_model = None
+        self.last_error = None
         profile_dir = os.environ.get("COSYVOICE_PROFILE_DIR")
         self.profile_store = ProfileStore(
             Path(profile_dir) if profile_dir else ROOT_DIR / "services" / "cosyvoice-service" / "data" / "profiles"
@@ -42,11 +43,21 @@ class CosyVoiceHandler:
     async def warmup(self):
         if self.test_mode:
             return {"status": "ok", "mode": "test"}
-        self._load_zero_shot_model()
+        try:
+            self._load_zero_shot_model()
+            self.last_error = None
+        except Exception as exc:
+            self.last_error = str(exc)
+            raise
         return {"status": "ready", "model": "CosyVoice2", "mode": "zero_shot"}
 
     async def health(self):
-        return HealthResponse(status="ok", model="CosyVoice", version="local").model_dump()
+        payload = HealthResponse(status="ok", model="CosyVoice", version="local").model_dump()
+        # ready 表示 zero_shot 权重是否已加载；懒加载模式下进程存活但未加载权重时不可直接合成。
+        payload["ready"] = self.zero_shot_model is not None or self.test_mode
+        if self.last_error:
+            payload["last_error"] = self.last_error
+        return payload
 
     async def clone(self, request, audio):
         profile = await self.profile_store.create(request, audio)
@@ -131,9 +142,18 @@ class CosyVoiceHandler:
         import torchaudio
 
         output = torch.concat(audio_chunks, dim=1)
+        sample_rate = 22050
         with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temp_output:
             output_path = temp_output.name
-        torchaudio.save(output_path, output, 22050, format="wav")
+        torchaudio.save(output_path, output, sample_rate, format="wav")
         content = Path(output_path).read_bytes()
         os.unlink(output_path)
-        return {"content": content, "content_type": "audio/wav", "headers": {"X-Sample-Rate": "22050"}}
+        duration_seconds = output.shape[1] / float(sample_rate)
+        return {
+            "content": content,
+            "content_type": "audio/wav",
+            "headers": {
+                "X-Sample-Rate": str(sample_rate),
+                "X-Audio-Duration": f"{duration_seconds:.3f}",
+            },
+        }

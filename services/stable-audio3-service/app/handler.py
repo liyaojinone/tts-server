@@ -194,6 +194,30 @@ def _silent_wav(duration_seconds: float, sample_rate: int) -> bytes:
     return out.getvalue()
 
 
+def _apply_peak_normalize(audio, *, target_dbfs: float, max_gain_db: float):
+    """把模型输出提升到可听电平。
+
+    Small 系列在少步数采样下输出峰値常在 -28 dBFS 左右，直接落盘会导致
+    “文件有内容但听不到”。这里只做提升，不做衰减，且限制最大增益避免放大底噪。
+    返回 (处理后的音频, 增益 dB)。
+    """
+    import numpy as np
+
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if peak <= 0:
+        return audio, 0.0
+
+    target_peak = 10 ** (target_dbfs / 20)
+    if peak >= target_peak:
+        return audio, 0.0
+
+    gain = min(target_peak / peak, 10 ** (max_gain_db / 20))
+    if gain <= 1.0:
+        return audio, 0.0
+
+    return np.clip(audio * gain, -1.0, 1.0), round(20 * math.log10(gain), 2)
+
+
 def _encode_wav(audio, sample_rate: int) -> bytes:
     try:
         import numpy as np
@@ -214,6 +238,23 @@ def _encode_wav(audio, sample_rate: int) -> bytes:
         raise RuntimeError(f"Unsupported generated audio shape: {audio.shape}")
     if not np.isfinite(audio).all():
         raise RuntimeError("Stable Audio 3 generated non-finite audio samples")
+
+    peak_before = float(np.max(np.abs(audio))) if audio.size else 0.0
+    applied_gain_db = 0.0
+    if _truthy(os.environ.get("STABLE_AUDIO3_PEAK_NORMALIZE", "1")):
+        audio, applied_gain_db = _apply_peak_normalize(
+            audio,
+            target_dbfs=float(os.environ.get("STABLE_AUDIO3_TARGET_PEAK_DBFS", "-1")),
+            max_gain_db=float(os.environ.get("STABLE_AUDIO3_MAX_GAIN_DB", "30")),
+        )
+        _log_event(
+            "stableAudio3.generate.peakNormalize",
+            {
+                "peakBefore": round(peak_before, 6),
+                "peakAfter": round(float(np.max(np.abs(audio))) if audio.size else 0.0, 6),
+                "gainDb": applied_gain_db,
+            },
+        )
 
     channels, samples = audio.shape
     audio = np.clip(audio, -1.0, 1.0)
