@@ -27,6 +27,8 @@ def test_load_provider_configs():
         "gpt_sovits_v2pro",
         "index_tts_2",
         "index_tts_2_5",
+        "qwen3_tts",
+        "zipvoice_distill",
         "campplus_speaker_diarization",
         "qwen3_forced_aligner_0_6b",
         "qwen3_asr_0_6b",
@@ -42,10 +44,12 @@ def test_load_provider_configs():
         "gptsovits",
         "indextts",
         "qwen3-asr",
+        "qwen3-tts",
         "speaker-diarization",
         "stableaudio3",
         "tiger-dnr",
         "voxcpm",
+        "zipvoice",
     }
     assert {provider.runtime.launch_mode for provider in providers} == {"process"}
 

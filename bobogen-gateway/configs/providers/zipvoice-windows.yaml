@@ -1,0 +1,36 @@
+provider_id: zipvoice_distill
+model_id: zipvoice_distill
+provider_type: zipvoice
+display_name: ZipVoice Distill
+enabled: true
+runtime:
+  root_dir: ${BOBOGEN_ROOT}\services\zipvoice-service
+  cwd: ${BOBOGEN_ROOT}\services\zipvoice-service
+  command:
+    - powershell
+    - -File
+    - ${BOBOGEN_ROOT}\services\zipvoice-service\start.ps1
+  env:
+    PYTHONPATH: ${BOBOGEN_ROOT}\services\zipvoice-service;${BOBOGEN_ROOT}\bobogen-protocol\src;${BOBOGEN_ROOT}\bobogen-service-kit\src;${BOBOGEN_ROOT}\models\zipvoice\repo
+    ZIPVOICE_REPO_DIR: ${BOBOGEN_ROOT}\models\zipvoice\repo
+    ZIPVOICE_MODEL_DIR: ${BOBOGEN_ROOT}\models\zipvoice\checkpoints
+    ZIPVOICE_VOCODER_DIR: ${BOBOGEN_ROOT}\models\zipvoice\vocos-24khz
+    ZIPVOICE_PROFILE_DIR: ${BOBOGEN_ROOT}\services\zipvoice-service\data\profiles
+    ZIPVOICE_OUTPUT_DIR: ${BOBOGEN_ROOT}\models\zipvoice\outputs
+    ZIPVOICE_PORT: "5117"
+    ZIPVOICE_PRELOAD_ON_STARTUP: "false"
+    PYTORCH_CUDA_ALLOC_CONF: "garbage_collection_threshold:0.85,max_split_size_mb:128"
+  startup_timeout_ms: 180000
+  request_timeout_ms: 600000
+  idle_shutdown_seconds: 0
+network:
+  host: 127.0.0.1
+  port: 5117
+  base_url: http://127.0.0.1:5117
+  healthcheck_path: /v1/health
+capabilities:
+  voices: true
+  synthesize: true
+  clone: true
+  stream: false
+voices: []

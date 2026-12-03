@@ -5,10 +5,12 @@ from app.adapters.f5tts import F5TTSAdapter
 from app.adapters.gptsovits import GPTSoVITSAdapter
 from app.adapters.indextts import IndexTTSAdapter
 from app.adapters.qwen3_asr import Qwen3ASRAdapter
+from app.adapters.qwen3_tts import Qwen3TTSAdapter
 from app.adapters.speaker_diarization import SpeakerDiarizationAdapter
 from app.adapters.stableaudio3 import StableAudio3Adapter
 from app.adapters.tiger_dnr import TigerDNRAdapter
 from app.adapters.voxcpm import VoxCPMAdapter
+from app.adapters.zipvoice import ZipVoiceAdapter
 from app.config import PROVIDER_DIR, load_provider_configs, validate_provider_configs
 from app.core.exceptions import ModelNotFoundError, ProviderNotFoundError
 
@@ -38,10 +40,12 @@ class ProviderRegistry:
             "gptsovits": GPTSoVITSAdapter,
             "indextts": IndexTTSAdapter,
             "qwen3-asr": Qwen3ASRAdapter,
+            "qwen3-tts": Qwen3TTSAdapter,
             "speaker-diarization": SpeakerDiarizationAdapter,
             "stableaudio3": StableAudio3Adapter,
             "tiger-dnr": TigerDNRAdapter,
             "voxcpm": VoxCPMAdapter,
+            "zipvoice": ZipVoiceAdapter,
         }
         return mapping[provider_type]()
 

@@ -1,0 +1,35 @@
+provider_id: qwen3_tts
+model_id: qwen3_tts
+provider_type: qwen3-tts
+display_name: Qwen3-TTS 0.6B
+enabled: true
+runtime:
+  root_dir: ${BOBOGEN_ROOT}\services\qwen3-tts-service
+  cwd: ${BOBOGEN_ROOT}\services\qwen3-tts-service
+  command:
+    - powershell
+    - -File
+    - ${BOBOGEN_ROOT}\services\qwen3-tts-service\start.ps1
+  env:
+    PYTHONPATH: ${BOBOGEN_ROOT}\services\qwen3-tts-service;${BOBOGEN_ROOT}\bobogen-protocol\src;${BOBOGEN_ROOT}\bobogen-service-kit\src
+    QWEN3_TTS_MODEL_DIR: ${BOBOGEN_ROOT}\models\qwen3-tts\checkpoints
+    QWEN3_TTS_PROFILE_DIR: ${BOBOGEN_ROOT}\services\qwen3-tts-service\data\profiles
+    QWEN3_TTS_OUTPUT_DIR: ${BOBOGEN_ROOT}\models\qwen3-tts\outputs
+    QWEN3_TTS_PORT: "5116"
+    QWEN3_TTS_USE_BF16: "true"
+    QWEN3_TTS_PRELOAD_ON_STARTUP: "false"
+    PYTORCH_CUDA_ALLOC_CONF: "garbage_collection_threshold:0.85,max_split_size_mb:128"
+  startup_timeout_ms: 180000
+  request_timeout_ms: 600000
+  idle_shutdown_seconds: 0
+network:
+  host: 127.0.0.1
+  port: 5116
+  base_url: http://127.0.0.1:5116
+  healthcheck_path: /v1/health
+capabilities:
+  voices: true
+  synthesize: true
+  clone: true
+  stream: false
+voices: []

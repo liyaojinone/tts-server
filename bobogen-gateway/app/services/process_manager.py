@@ -1,5 +1,6 @@
 import asyncio
 import os
+import signal
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -159,6 +160,10 @@ class ProcessManager:
         if await self._is_healthy(provider_id):
             return self._mark_healthy(state, None)
 
+        # 单卡显存互斥保护（默认开启，可用 BOBOGEN_EXCLUSIVE_GPU=0 关闭）：
+        # 启动新模型子进程前先停掉其他托管中的模型进程，释放显存并支持 TTS/SFX/Music 全自动无缝切换
+        await self._release_other_providers(provider_id)
+
         state.status = "starting"
         state.startup_attempts += 1
         state.pid = await self._launch_process(provider)
@@ -184,6 +189,90 @@ class ProcessManager:
         state.last_used_at = datetime.now()
         return state
 
+    async def _release_other_providers(self, target_provider_id: str) -> None:
+        flag = os.environ.get("BOBOGEN_EXCLUSIVE_GPU", "1").strip().lower()
+        if flag in ("0", "false", "no", "off"):
+            return
+        stopped_any = False
+        for other_id, provider in self.providers.items():
+            if other_id == target_provider_id:
+                continue
+            state = self.get_state(other_id)
+            pid = state.pid
+            if pid is None:
+                # 网关重启或外部启动后，状态会被探活恢复为 healthy 但 pid 为空；
+                # 只按 self._processes 清理会漏掉这些孤儿进程，导致新模型启动时显存不足。
+                pid = self._find_listening_pid(provider.network.port)
+            if pid is None:
+                if state.status in ("healthy", "running", "starting"):
+                    state.status = "stopped"
+                    state.pid = None
+                continue
+            self._terminate_pid(pid)
+            self._processes.pop(other_id, None)
+            state.status = "stopped"
+            state.pid = None
+            stopped_any = True
+        if stopped_any:
+            await asyncio.sleep(0.5)
+
+    def _find_listening_pid(self, port: int) -> int | None:
+        """按端口查找监听进程，用于清理网关未跟踪的孤儿模型服务。"""
+
+        if not port:
+            return None
+        if os.name == "nt":
+            try:
+                result = subprocess.run(
+                    ["netstat", "-ano", "-p", "tcp"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            for line in result.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 5 or parts[0].upper() != "TCP":
+                    continue
+                if not parts[1].endswith(f":{port}") or parts[3].upper() != "LISTENING":
+                    continue
+                try:
+                    return int(parts[4])
+                except ValueError:
+                    return None
+            return None
+        try:
+            result = subprocess.run(
+                ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        for line in result.stdout.splitlines():
+            try:
+                return int(line.strip())
+            except ValueError:
+                continue
+        return None
+
+    def _terminate_pid(self, pid: int) -> None:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                check=False,
+                capture_output=True,
+            )
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+
     def _terminate_process(self, provider_id: str) -> None:
         process = self._processes.pop(provider_id, None)
         if process is None or process.poll() is not None:
@@ -198,8 +287,13 @@ class ProcessManager:
             process.terminate()
 
     async def stop(self, provider_id: str) -> None:
+        tracked = provider_id in self._processes
         self._terminate_process(provider_id)
         state = self.get_state(provider_id)
+        if not tracked:
+            pid = state.pid or self._find_listening_pid(state.port)
+            if pid is not None:
+                self._terminate_pid(pid)
         state.status = "stopped"
         state.pid = None
 

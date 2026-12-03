@@ -137,6 +137,26 @@ MODEL_SOURCE_PROFILES: dict[str, dict] = {
             "limitations": [],
         },
     },
+    "qwen3_tts": {
+        "platforms": ["huggingface", "modelscope"],
+        "support": "full",
+        "note": "Qwen3-TTS 0.6B-Base 权重在 Hugging Face 与 ModelScope 均有官方发布（Apache 2.0）。",
+        "mirror": {
+            "level": "full",
+            "channels": ["modelscope", "huggingface", "pip"],
+            "limitations": [],
+        },
+    },
+    "zipvoice_distill": {
+        "platforms": ["huggingface"],
+        "support": "full",
+        "note": "ZipVoice Distill 与 Vocos 声码器通过 Hugging Face Hub（支持镜像加速）下载（Apache 2.0）。",
+        "mirror": {
+            "level": "full",
+            "channels": ["huggingface", "pip"],
+            "limitations": [],
+        },
+    },
     "voxcpm2": {
         "platforms": ["huggingface", "modelscope"],
         "support": "conditional",

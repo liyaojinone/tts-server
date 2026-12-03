@@ -705,3 +705,48 @@ def test_sanitize_proxy_environment_rewrites_both_case_variants():
     assert env["NO_PROXY"] == "localhost"
     assert env["no_proxy"] == ""
     assert env["HTTP_PROXY"] == "http://127.0.0.1:7890"
+
+
+def test_release_other_providers_stops_untracked_listener():
+    """网关重启后 adopted 服务 pid 为空；必须按端口清理，避免显存叠加导致 OOM。"""
+
+    from app.core.state import ProviderRuntimeState
+    from app.schemas.provider import ProviderConfig, RuntimeConfig, NetworkConfig, CapabilityConfig
+    from app.services.process_manager import ProcessManager
+
+    def provider(provider_id: str, port: int) -> ProviderConfig:
+        return ProviderConfig(
+            provider_id=provider_id,
+            provider_type="test",
+            display_name=provider_id,
+            enabled=True,
+            runtime=RuntimeConfig(
+                root_dir=".",
+                cwd=".",
+                command=["python", "app.py"],
+                env={},
+                startup_timeout_ms=1000,
+                request_timeout_ms=1000,
+                idle_shutdown_seconds=0,
+            ),
+            network=NetworkConfig(
+                host="127.0.0.1",
+                port=port,
+                base_url=f"http://127.0.0.1:{port}",
+                healthcheck_path="/health",
+            ),
+            capabilities=CapabilityConfig(voices=True, synthesize=True, clone=False, stream=False),
+        )
+
+    manager = ProcessManager({"zip": provider("zip", 5117), "sfx": provider("sfx", 5106)})
+    manager._states["zip"] = ProviderRuntimeState(
+        provider_id="zip", status="stopped", pid=None, port=5117
+    )
+    killed: list[int] = []
+    manager._find_listening_pid = lambda port: 4321 if port == 5117 else None  # type: ignore[method-assign]
+    manager._terminate_pid = lambda pid: killed.append(pid)  # type: ignore[method-assign]
+
+    asyncio.run(manager._release_other_providers("sfx"))
+
+    assert killed == [4321]
+    assert manager.get_state("zip").status == "stopped"

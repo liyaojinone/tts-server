@@ -72,6 +72,8 @@ def test_management_catalog_contains_all_configured_local_models_and_repository_
         "gpt_sovits_v2pro",
         "index_tts_2",
         "index_tts_2_5",
+        "qwen3_tts",
+        "zipvoice_distill",
         "voxcpm2",
         "stable_audio_3_small_sfx",
         "stable_audio_3_small_music",
