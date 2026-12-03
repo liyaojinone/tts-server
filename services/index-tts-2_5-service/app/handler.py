@@ -95,6 +95,23 @@ def _soundfile_duration(path):
         return None
 
 
+def persist_uploaded_reference(raw_bytes: bytes, suffix: str, cache_dir: Path) -> str:
+    """按上传音频内容的 SHA-256 写入稳定缓存路径，确保同参考音频能命中底层特征缓存。"""
+    safe_suffix = suffix if suffix and suffix.startswith(".") and len(suffix) <= 10 else ".wav"
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    target = cache_dir / f"upload_{digest}{safe_suffix}"
+    if not target.exists() or target.stat().st_size != len(raw_bytes):
+        tmp = cache_dir / f".upload_{digest}_{os.getpid()}_{threading.get_ident()}{safe_suffix}"
+        try:
+            tmp.write_bytes(raw_bytes)
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+    return str(target)
+
+
 def limit_reference_audio(path, max_seconds, cache_dir: Path | None = None):
     """把参考音频裁剪到 max_seconds 以内，返回 (使用的路径, 待清理的临时路径)。
 
@@ -359,16 +376,12 @@ class IndexTTS25Handler:
         emotion_reference_audio = request.parameters.extra.get("_emotion_reference_audio_upload")
         if reference_audio is not None:
             suffix = Path(reference_audio.filename or "").suffix or ".wav"
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_ref:
-                temp_ref.write(await reference_audio.read())
-                ref_audio_path = temp_ref.name
-                cleanup_path = temp_ref.name
+            raw_ref = await reference_audio.read()
+            ref_audio_path = persist_uploaded_reference(raw_ref, suffix, self.ref_cache_dir)
         if emotion_reference_audio is not None:
             suffix = Path(emotion_reference_audio.filename or "").suffix or ".wav"
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_emo:
-                temp_emo.write(await emotion_reference_audio.read())
-                emotion_audio_path = temp_emo.name
-                emotion_cleanup_path = temp_emo.name
+            raw_emo = await emotion_reference_audio.read()
+            emotion_audio_path = persist_uploaded_reference(raw_emo, suffix, self.ref_cache_dir)
 
         if not ref_audio_path:
             raise ValueError("IndexTTS-2.5 requires reference audio")
@@ -387,15 +400,25 @@ class IndexTTS25Handler:
             return {"content": b"RIFF", "content_type": "audio/wav", "headers": headers}
 
         max_reference_seconds = resolve_max_reference_seconds()
-        cache_dir = None if cleanup_path else self.ref_cache_dir
+        same_emo_as_ref = bool(emotion_audio_path) and (
+            emotion_audio_path == ref_audio_path
+            or (
+                Path(emotion_audio_path).exists()
+                and Path(ref_audio_path).exists()
+                and Path(emotion_audio_path).resolve() == Path(ref_audio_path).resolve()
+            )
+        )
         ref_audio_path, ref_trim_cleanup = limit_reference_audio(
-            ref_audio_path, max_reference_seconds, cache_dir=cache_dir
+            ref_audio_path, max_reference_seconds, cache_dir=self.ref_cache_dir
         )
         if emotion_audio_path:
-            emo_cache_dir = None if emotion_cleanup_path else self.ref_cache_dir
-            emotion_audio_path, emotion_trim_cleanup = limit_reference_audio(
-                emotion_audio_path, max_reference_seconds, cache_dir=emo_cache_dir
-            )
+            if same_emo_as_ref:
+                emotion_audio_path = ref_audio_path
+                emotion_trim_cleanup = None
+            else:
+                emotion_audio_path, emotion_trim_cleanup = limit_reference_audio(
+                    emotion_audio_path, max_reference_seconds, cache_dir=self.ref_cache_dir
+                )
         else:
             emotion_trim_cleanup = None
 

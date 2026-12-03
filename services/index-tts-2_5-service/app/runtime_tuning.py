@@ -23,6 +23,7 @@
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import os
 from typing import Optional
 
@@ -241,6 +242,120 @@ def apply_cfm_tuning(tts) -> Optional[dict]:
     return {"steps": steps, "cfg": cfg}
 
 
+DEFAULT_PROMPT_CACHE_SIZE = 16
+
+
+def _tensor_to_device(value, device):
+    if value is not None and hasattr(value, "to"):
+        return value.to(device)
+    return value
+
+
+def _tensor_to_cpu(value):
+    if value is not None and hasattr(value, "detach"):
+        return value.detach().cpu()
+    return value
+
+
+def install_prompt_lru_cache(tts, max_entries: Optional[int] = None) -> Optional[dict]:
+    """为 IndexTTS2 实例加一层多角色参考音频特征 LRU 缓存（零显存增量，不改官方源码）。
+
+    官方 infer_v2_5 仅保留 1 组 cache_spk_* / cache_emo_*，多角色交替对白会反复击穿缓存
+    并在 6GB 卡的 CPU w2v-BERT 上重算；同时当 emo_audio_prompt == spk_audio_prompt 时，
+    还会对同一份音频跑两遍 w2v-BERT。本包装器把已编码特征以 CPU Tensor 缓存（默认 16 角色），
+    命中时 0.5ms 搬回目标设备并直接复用，彻底消灭重复编码。
+    """
+    if max_entries is None:
+        raw = os.environ.get("INDEXTTS_PROMPT_CACHE_SIZE")
+        if raw is None or not raw.strip():
+            max_entries = DEFAULT_PROMPT_CACHE_SIZE
+        else:
+            try:
+                max_entries = int(raw)
+            except ValueError:
+                max_entries = DEFAULT_PROMPT_CACHE_SIZE
+    if max_entries <= 0 or not hasattr(tts, "infer"):
+        return None
+    if getattr(tts, "_bobogen_prompt_lru_installed", False):
+        return {"max_entries": max_entries}
+
+    spk_cache: OrderedDict[str, dict] = OrderedDict()
+    emo_cache: OrderedDict[str, object] = OrderedDict()
+    original_infer = tts.infer
+
+    def _put_lru(cache: OrderedDict, key: str, value) -> None:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_entries:
+            cache.popitem(last=False)
+
+    def cached_infer(*args, **kwargs):
+        spk_prompt = kwargs.get("spk_audio_prompt")
+        if spk_prompt is None and len(args) >= 1:
+            spk_prompt = args[0]
+        emo_prompt = kwargs.get("emo_audio_prompt")
+        effective_emo = emo_prompt or spk_prompt
+        target_device = getattr(tts, "device", None)
+
+        if spk_prompt and getattr(tts, "cache_spk_audio_prompt", None) != spk_prompt:
+            entry = spk_cache.get(spk_prompt)
+            if entry is not None:
+                spk_cache.move_to_end(spk_prompt)
+                tts.cache_spk_audio_prompt = spk_prompt
+                tts.cache_spk_cond = _tensor_to_device(entry["spk_cond"], target_device)
+                tts.cache_s2mel_style = _tensor_to_device(entry["s2mel_style"], target_device)
+                tts.cache_s2mel_prompt = _tensor_to_device(entry["s2mel_prompt"], target_device)
+                tts.cache_mel = _tensor_to_device(entry["mel"], target_device)
+
+        if effective_emo and getattr(tts, "cache_emo_audio_prompt", None) != effective_emo:
+            if (
+                effective_emo == spk_prompt
+                and getattr(tts, "cache_spk_audio_prompt", None) == spk_prompt
+                and getattr(tts, "cache_spk_cond", None) is not None
+            ):
+                tts.cache_emo_audio_prompt = spk_prompt
+                tts.cache_emo_cond = tts.cache_spk_cond
+            else:
+                cached_emo = emo_cache.get(effective_emo)
+                if cached_emo is not None:
+                    emo_cache.move_to_end(effective_emo)
+                    tts.cache_emo_audio_prompt = effective_emo
+                    tts.cache_emo_cond = _tensor_to_device(cached_emo, target_device)
+
+        result = original_infer(*args, **kwargs)
+
+        cur_spk = getattr(tts, "cache_spk_audio_prompt", None)
+        if cur_spk and getattr(tts, "cache_spk_cond", None) is not None:
+            _put_lru(
+                spk_cache,
+                cur_spk,
+                {
+                    "spk_cond": _tensor_to_cpu(getattr(tts, "cache_spk_cond", None)),
+                    "s2mel_style": _tensor_to_cpu(getattr(tts, "cache_s2mel_style", None)),
+                    "s2mel_prompt": _tensor_to_cpu(getattr(tts, "cache_s2mel_prompt", None)),
+                    "mel": _tensor_to_cpu(getattr(tts, "cache_mel", None)),
+                },
+            )
+            # 同一份音频作为默认情感参考时，直接同步复用 spk_cond，避免下次再跑第二遍 w2v-BERT
+            if (
+                effective_emo == cur_spk
+                and getattr(tts, "cache_emo_audio_prompt", None) != cur_spk
+            ):
+                tts.cache_emo_audio_prompt = cur_spk
+                tts.cache_emo_cond = tts.cache_spk_cond
+
+        cur_emo = getattr(tts, "cache_emo_audio_prompt", None)
+        if cur_emo and cur_emo != cur_spk and getattr(tts, "cache_emo_cond", None) is not None:
+            _put_lru(emo_cache, cur_emo, _tensor_to_cpu(getattr(tts, "cache_emo_cond", None)))
+
+        return result
+
+    tts.infer = cached_infer
+    tts._bobogen_prompt_lru_installed = True
+    tts._bobogen_prompt_lru_caches = (spk_cache, emo_cache)
+    return {"max_entries": max_entries}
+
+
 def apply(tts) -> dict:
     """在模型（含 Qwen 释放）处理完后调用一次，返回实际生效的配置。"""
     profile = resolve_profile()
@@ -258,4 +373,8 @@ def apply(tts) -> dict:
     cfm = apply_cfm_tuning(tts)
     if cfm:
         applied["cfm"] = cfm
+
+    lru = install_prompt_lru_cache(tts)
+    if lru:
+        applied["prompt_cache"] = lru
     return applied
