@@ -2136,13 +2136,15 @@ class ModelInstaller:
         """构造目录体积进度事件；已知总量时同时给出 fraction。"""
 
         if total_bytes and total_bytes > 0:
-            fraction = min(size / total_bytes, 0.99)
+            # 轮询目录体积时可能包含 .cache 临时分片或重试残留，避免展示出“已写入 > 总量”
+            shown_size = min(size, total_bytes)
+            fraction = min(shown_size / total_bytes, 0.99)
             return InstallProgress(
                 step,
-                f"{label} 已写入 {self._format_bytes(size)}/{self._format_bytes(total_bytes)}"
+                f"{label} 已写入 {self._format_bytes(shown_size)}/{self._format_bytes(total_bytes)}"
                 f"（{fraction * 100:.0f}%）",
                 fraction,
-                transferred_bytes=size,
+                transferred_bytes=shown_size,
                 total_bytes=total_bytes,
                 bytes_per_second=bytes_per_second,
                 eta_seconds=eta_seconds,
@@ -2272,7 +2274,13 @@ class ModelInstaller:
 
     def _hf_source_kwargs(self) -> dict[str, str]:
         kwargs: dict[str, str] = {}
-        if self._source_config.modelscope_enabled and self._source_config.hf_endpoint:
+        # 受限（gated）仓库需要携带 HF Token 鉴权；走 hf-mirror 会在重定向到
+        # huggingface.co 时剥离 Authorization 请求头导致 401，因此带 token 时直连官方源。
+        if (
+            self._source_config.modelscope_enabled
+            and self._source_config.hf_endpoint
+            and not self._hf_token
+        ):
             kwargs["endpoint"] = self._source_config.hf_endpoint
         if self._hf_token:
             kwargs["token"] = self._hf_token
@@ -3036,6 +3044,10 @@ class ModelInstaller:
             raise ModelInstallError(f"安装命令失败（退出码 {return_code}）: {' '.join(args)}")
 
 
+class ModelInstallCancelledError(RuntimeError):
+    """用户主动取消模型资源安装任务时抛出。"""
+
+
 class ModelInstallManager:
     """Serialize model resource jobs and expose JSON-safe job snapshots."""
 
@@ -3063,6 +3075,7 @@ class ModelInstallManager:
         self._jobs: dict[str, dict] = {}
         self._order: list[str] = []
         self._active_job_id: str | None = None
+        self._cancelled_jobs: set[str] = set()
 
     def start(
         self,
@@ -3187,6 +3200,31 @@ class ModelInstallManager:
                 return None
             return self._snapshot(job)
 
+    def cancel(self, job_id: str) -> dict | None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job["state"] in {"succeeded", "failed", "cancelled"}:
+                return self._snapshot(job)
+            self._cancelled_jobs.add(job_id)
+            if job["state"] == "queued":
+                self._queue = deque(item for item in self._queue if item[0] != job_id)
+                job["state"] = "cancelled"
+                job["step"] = "cancelled"
+                job["message"] = "已取消安装"
+                job["progress"] = _progress_snapshot(None, "已取消安装")
+                job["finished_at"] = _utc_now()
+            else:
+                job["message"] = "正在取消安装…"
+                job["progress"] = _progress_snapshot(
+                    job.get("progress", {}).get("fraction")
+                    if isinstance(job.get("progress"), dict)
+                    else None,
+                    "正在取消安装…",
+                )
+            return self._snapshot(job)
+
     def _run_job(self, job_id: str, hf_token: str | None = None) -> None:
         self._update(
             job_id,
@@ -3198,6 +3236,9 @@ class ModelInstallManager:
         )
 
         def progress(event: InstallProgress) -> None:
+            with self._lock:
+                if job_id in self._cancelled_jobs:
+                    raise ModelInstallCancelledError("已取消安装")
             self._update(
                 job_id,
                 state="running",
@@ -3231,6 +3272,16 @@ class ModelInstallManager:
             )
             if model.get("runtime_weight_policy") == "upstream_managed":
                 self._prefetch_official_weights(job_id, model)
+        except ModelInstallCancelledError:
+            self._update(
+                job_id,
+                state="cancelled",
+                step="cancelled",
+                message="已取消安装",
+                progress=_progress_snapshot(None, "已取消安装"),
+                finished_at=_utc_now(),
+                append_log=True,
+            )
         except Exception as exc:  # keep the concrete error visible to the UI
             LOGGER.exception("模型资源任务失败: %s", job_id)
             # 有些异常（例如 httpx.ReadTimeout）的字符串表示是空串；直接透传会让

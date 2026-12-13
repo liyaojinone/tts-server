@@ -921,6 +921,18 @@ async def model_service_job(job_id: str, request: Request):
 
 
 @router.post(
+    "/api/model-services/jobs/{job_id}/cancel",
+    tags=["06 模型服务管理"],
+    summary="取消模型资源安装任务",
+)
+async def cancel_model_service_job(job_id: str, request: Request):
+    job = _model_manager(request).cancel(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"未知任务: {job_id}")
+    return {"job": job}
+
+
+@router.post(
     "/api/model-services/{model_id}/start",
     tags=["06 模型服务管理"],
     summary="启动模型服务",
