@@ -118,7 +118,20 @@ function Invoke-NativeMode {
 
         if ($Daemon) {
             $logPath = Join-Path $gatewayDir "logs\gateway.log"
-            New-Item -ItemType File -Force -Path $logPath | Out-Null
+            if (Test-Path -LiteralPath $logPath) {
+                # 旧进程可能仍占用日志文件；清空失败时跳过，继续启动 Gateway
+                try {
+                    Clear-Content -LiteralPath $logPath -ErrorAction Stop
+                } catch {
+                    Write-Host "日志文件被占用，跳过清空并继续启动: $logPath"
+                }
+            } else {
+                try {
+                    New-Item -ItemType File -Path $logPath -ErrorAction Stop | Out-Null
+                } catch {
+                    Write-Host "无法创建日志文件，继续启动（日志可能不可用）: $logPath"
+                }
+            }
             # 合并 stderr 时先还原成原始文本：Windows PowerShell 5.1 会把原生命令的每行 stderr
             # 包装成 ErrorRecord，直接 Out-File 会写出 At line/CategoryInfo/NativeCommandError 噪音
             $daemonScript = "& '$gatewayPython' '$portableLauncher' --repo-root '$root' --packages '$gatewayPackages' --source '$gatewayDir' --module uvicorn -- app.main:create_app --factory --host 0.0.0.0 --port $Port 2>&1 | ForEach-Object { `$_.ToString() } | Out-File -FilePath '$logPath' -Append -Encoding utf8"
