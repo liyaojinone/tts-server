@@ -22,6 +22,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -130,6 +131,85 @@ MODELSCOPE_DOWNLOAD_ATTEMPTS = 3
 MODELSCOPE_DOWNLOAD_RETRY_DELAY_SECONDS = 2.0
 # UI 状态列里提示回退时使用的固定文案（不暴露英文异常原文）
 MODELSCOPE_FALLBACK_MESSAGE = "ModelScope 下载失败，回退 Hugging Face 源"
+
+# 取消安装时等待后台任务收尾的上限。下载/命令子进程会被立即强杀，正常几十毫秒
+# 内就会回到 cancelled；超过该上限仍强制把任务标记为终态，避免界面永久卡在
+# 「正在停止…」。
+INSTALL_CANCEL_SETTLE_TIMEOUT_SECONDS = 1.5
+
+
+def _terminate_process_tree(process: subprocess.Popen) -> None:
+    """强制结束进程及全部子进程。
+
+    Windows 下 ``Popen.terminate()`` 只结束直接子进程，git-remote-https、pip 的
+    下载子进程、Python 下载 worker 等会继续存活；必须使用 ``taskkill /T /F``。
+    POSIX 下优先按进程组强杀（启动子进程时已使用 ``start_new_session``）。
+    """
+
+    if process.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            return
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except OSError:
+            process.kill()
+    except Exception:  # noqa: BLE001 - 进程可能刚好退出，回退到直接 kill
+        try:
+            if process.poll() is None:
+                process.kill()
+        except OSError:
+            pass
+
+
+class _InstallCancellation:
+    """一次安装任务的取消令牌，并登记需要随取消一起强杀的进程树。"""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._processes: set[subprocess.Popen] = set()
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    def wait(self, timeout: float) -> bool:
+        """等待若干秒；期间收到取消会立即返回 True。"""
+
+        return self._event.wait(timeout)
+
+    def cancel(self) -> None:
+        self._event.set()
+        with self._lock:
+            processes = list(self._processes)
+        for process in processes:
+            _terminate_process_tree(process)
+
+    def register(self, process: subprocess.Popen) -> bool:
+        """登记子进程；若取消已发生则立即强杀并返回 False。"""
+
+        with self._lock:
+            if self._event.is_set():
+                cancelled = True
+            else:
+                self._processes.add(process)
+                cancelled = False
+        if cancelled:
+            _terminate_process_tree(process)
+            return False
+        return True
+
+    def unregister(self, process: subprocess.Popen) -> None:
+        with self._lock:
+            self._processes.discard(process)
+
 
 # 认证/权限类错误（受限 gated 仓库、无效令牌）重试不会成功。继续重试只会
 # 拖延失败时间，还会让用户误以为是网络抖动。命中这些标记时立即失败。
@@ -542,6 +622,7 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "target": "models/index-tts/checkpoints",
                 # 镜像加速时改从 ModelScope 下同名仓库（实测 5622.69 MiB，与 HF
                 # 锁定 commit 的文件清单/体积一致）
+                "modelscope": {"repo_id": "IndexTeam/IndexTTS-2", "revision": "master"},
             },
             # 官方运行时 infer_v2 会另外从 Hugging Face 取以下权重；
             # 全部预置到项目内缓存（HF_HOME=models/index-tts/hf-home），
@@ -556,8 +637,12 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "revision": "da985ba0987f70aaeb84a80f2851cfac8c697a7b",
                 "cache_dir": "models/index-tts/hf-home/hub",
                 "allow_patterns": ["*.json", "model.safetensors"],
+                # conformer_shaw.pt 是上游训练产物，Wav2Vec2BertModel/特征提取器
+                # 只读 model.safetensors 与 json；忽略全部 .pt/.ckpt/.bin 训练权重。
+                "ignore_patterns": ["conformer_shaw.pt", "*.pt", "*.ckpt", "*.bin"],
                 # MS 同名仓库实测 4435.73 MiB（含未使用的 conformer_shaw.pt），
                 # allow_patterns 同样生效，只取 model.safetensors 与 json
+                "modelscope": {"repo_id": "facebook/w2v-bert-2.0", "revision": "master"},
             },
             {
                 "kind": "hf_snapshot_cache",
@@ -566,6 +651,7 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "cache_dir": "models/index-tts/hf-home/hub",
                 "allow_patterns": ["semantic_codec/*"],
                 # MS 同名仓库实测 6276.15 MiB，semantic_codec/ 子树一致
+                "modelscope": {"repo_id": "amphion/MaskGCT", "revision": "master"},
             },
             # 下面两个仓库在 ModelScope 上没有等价仓库，只能继续走 Hugging Face：
             # - funasr/campplus：MS 的 funasr/campplus、AI-ModelScope/campplus、
@@ -589,6 +675,7 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 # bigvgan.py:511 硬编码该文件名）；仓库里另外 3.2G 是判别器
                 # 优化器等训练产物，不参与推理，没必要下载。
                 "allow_patterns": ["config.json", "bigvgan_generator.pt"],
+                "ignore_patterns": ["*discriminator*", "*3msteps*", "*.bin", "*.ckpt", "*.safetensors"],
             },
         ],
     },
@@ -626,6 +713,7 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "IndexTeam/IndexTTS-2.5",
                 "revision": "c39ce5ba981572cb187443877ff559dfb246ce63",
                 "target": "models/index-tts-2_5/checkpoints",
+                "modelscope": {"repo_id": "IndexTeam/IndexTTS-2.5", "revision": "master"},
             },
             # IndexTTS-2.5 运行时 infer_v2_5 直接读取 checkpoints/hf_cache 下的本地目录
             {
@@ -633,7 +721,12 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "facebook/w2v-bert-2.0",
                 "revision": "da985ba0987f70aaeb84a80f2851cfac8c697a7b",
                 "target": "models/index-tts-2_5/checkpoints/hf_cache/w2v-bert-2.0",
+                # IndexTTS-2.5 只用 Wav2Vec2BertModel + 特征提取器读取
+                # model.safetensors 与 json/config；上游训练产物 conformer_shaw.pt
+                # （2.16 GiB）必须排除，否则进度会卡在 99% 且白耗大量下载时间。
                 "allow_patterns": ["*.json", "model.safetensors"],
+                "ignore_patterns": ["conformer_shaw.pt", "*.pt", "*.ckpt", "*.bin"],
+                "modelscope": {"repo_id": "facebook/w2v-bert-2.0", "revision": "master"},
             },
             {
                 "kind": "hf_snapshot_local",
@@ -647,7 +740,10 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "nvidia/bigvgan_v2_22khz_80band_256x",
                 "revision": "633ff708ed5b74903e86ff1298cf4a98e921c513",
                 "target": "models/index-tts-2_5/checkpoints/hf_cache/bigvgan",
+                # 推理只读 config.json + bigvgan_generator.pt；排除判别器/3msteps
+                # 等训练产物，避免下载 3GB+ 冗余文件。
                 "allow_patterns": ["config.json", "bigvgan_generator.pt"],
+                "ignore_patterns": ["*discriminator*", "*3msteps*", "*.bin", "*.ckpt", "*.safetensors"],
             },
         ],
     },
@@ -799,6 +895,7 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 # 镜像加速时从 ModelScope 同名仓库下载；MS master 实测与 HF 锁定
                 # commit 的 8 个文件体积完全一致，仅多一个 tokenization_voxcpm2.py
                 # （Python 分词扩展，权重加载不读它），按需求仍以 master 为准
+                "modelscope": {"repo_id": "openbmb/VoxCPM2", "revision": "master"},
             }
         ],
     },
@@ -821,6 +918,10 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 # 同名仓库公开可下（实测 resolve/master/model_config.json 与
                 # LICENSE.md 均 200，无需任何凭据，体积 3331.74 MiB），所以镜像
                 # 加速开启时 gated 限制被这条路径自然绕过，无需 GatedRepo 处理
+                "modelscope": {
+                    "repo_id": "stabilityai/stable-audio-3-small-sfx",
+                    "revision": "master",
+                },
             }
         ],
     },
@@ -842,6 +943,10 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 # 同名仓库公开可下（实测 resolve/master/model_config.json 与
                 # LICENSE.md 均 200，无需任何凭据，体积 3331.74 MiB），所以镜像
                 # 加速开启时 gated 限制被这条路径自然绕过，无需 GatedRepo 处理
+                "modelscope": {
+                    "repo_id": "stabilityai/stable-audio-3-small-music",
+                    "revision": "master",
+                },
             }
         ],
     },
@@ -863,6 +968,10 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 # 同名仓库公开可下（实测 resolve/master/model_config.json 与
                 # LICENSE.md 均 200，无需任何凭据，体积 9961.43 MiB），所以镜像
                 # 加速开启时 gated 限制被这条路径自然绕过，无需 GatedRepo 处理
+                "modelscope": {
+                    "repo_id": "stabilityai/stable-audio-3-medium",
+                    "revision": "master",
+                },
             }
         ],
     },
@@ -1162,9 +1271,20 @@ class ModelInstaller:
         self.repo_root = repo_root.resolve()
         self._source_config = ModelSourceConfig()
         self._hf_token: str | None = None
+        self._cancel = _InstallCancellation()
         # pip 索引测速结果缓存：(单调时钟, 排序后的地址)。同一次安装内复用，
         # 避免每条依赖命令都重新探测一遍。
         self._pip_index_cache: tuple[float, list[str]] | None = None
+
+    def _check_cancelled(self) -> None:
+        if self._cancel.is_set():
+            raise ModelInstallCancelledError("已取消安装")
+
+    def _sleep_or_cancel(self, seconds: float) -> None:
+        """等待重试间隔；一旦用户取消立即唤醒并抛出取消异常。"""
+
+        if self._cancel.wait(seconds):
+            raise ModelInstallCancelledError("已取消安装")
 
     def run(
         self,
@@ -1174,10 +1294,13 @@ class ModelInstaller:
         mirror: str | None = None,
         source_config: ModelSourceConfig | Mapping[str, object] | None = None,
         hf_token: str | None = None,
+        cancel_token: _InstallCancellation | None = None,
     ) -> None:
         if operation not in {"download", "repair"}:
             raise ModelInstallError(f"不支持的资源操作: {operation}")
 
+        self._cancel = cancel_token or _InstallCancellation()
+        self._check_cancelled()
         self._source_config = self._resolve_source_config(mirror, source_config)
         self._pip_index_cache = None
 
@@ -1236,12 +1359,17 @@ class ModelInstaller:
 
         resources = plan.get("resources", [])
         for index, resource in enumerate(resources, start=1):
+            self._check_cancelled()
             progress(InstallProgress("download", f"处理官方资源 {index}/{len(resources)}"))
             last_error: Exception | None = None
             for attempt in range(1, RESOURCE_DOWNLOAD_ATTEMPTS + 1):
+                self._check_cancelled()
                 try:
-                    self._download_resource(resource, progress)
+                    self._download_resource_with_isolation(resource, progress)
+                except ModelInstallCancelledError:
+                    raise
                 except Exception as exc:  # 网络类错误统一重试
+                    self._check_cancelled()
                     last_error = exc
                     if _is_authentication_error(exc):
                         # gated 仓库/无效令牌：重试不会成功，直接进入失败处理
@@ -1255,11 +1383,12 @@ class ModelInstaller:
                                 f"{delay} 秒后自动重试: {exc}",
                             )
                         )
-                        time.sleep(delay)
+                        self._sleep_or_cancel(delay)
                     continue
                 last_error = None
                 break
             if last_error is not None:
+                self._check_cancelled()
                 if requires_huggingface_token(model_id):
                     raise ModelInstallError(
                         f"{last_error}\n提示：{model_id} 的权重托管在 Hugging Face 且为受限（gated）模型，"
@@ -1718,6 +1847,7 @@ class ModelInstaller:
                 # 超时说明链路长时间无进展，重试只会再等一个超时周期，直接失败
                 raise
             except ModelInstallError as exc:
+                self._check_cancelled()
                 last_error = exc
                 if attempt >= attempts:
                     break
@@ -1728,7 +1858,7 @@ class ModelInstaller:
                         f"{label}失败（第 {attempt} 次），{delay} 秒后自动重试: {exc}",
                     )
                 )
-                time.sleep(delay)
+                self._sleep_or_cancel(delay)
         assert last_error is not None
         raise last_error
 
@@ -1795,6 +1925,7 @@ class ModelInstaller:
     ) -> None:
         """执行一条 git 命令：带超时、进度解析和中文错误信息。"""
 
+        self._check_cancelled()
         label = label or "git 命令"
         env = _git_environment()
         try:
@@ -1807,10 +1938,13 @@ class ModelInstaller:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                start_new_session=(os.name != "nt"),
             )
         except OSError as exc:
             raise ModelInstallError(f"无法执行 {label}: {args[0]}: {exc}") from exc
 
+        if not self._cancel.register(process):
+            raise ModelInstallCancelledError("已取消安装")
         state_lock = threading.Lock()
         state = {"finished": False, "timed_out": False}
 
@@ -1845,11 +1979,14 @@ class ModelInstaller:
             watchdog.cancel()
             with state_lock:
                 state["finished"] = True
+            self._cancel.unregister(process)
             if process.stdout is not None:
                 process.stdout.close()
             if process.poll() is None:
                 self._terminate_process(process)
 
+        if self._cancel.is_set():
+            raise ModelInstallCancelledError("已取消安装")
         if state["timed_out"] and return_code != 0:
             raise _GitCommandTimeoutError(
                 f"{label}超过 {timeout} 秒仍未完成，已终止；请检查网络后重试。"
@@ -1866,24 +2003,9 @@ class ModelInstaller:
 
     @staticmethod
     def _terminate_process(process: subprocess.Popen) -> None:
-        """结束 git 进程树；Windows 下 git-remote-https 是独立子进程。"""
+        """结束进程树；Windows 下子进程需要 taskkill /T /F 才会一起退出。"""
 
-        if process.poll() is not None:
-            return
-        try:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                    capture_output=True,
-                    check=False,
-                )
-                return
-            process.kill()
-        except OSError:
-            try:
-                process.kill()
-            except OSError:
-                pass
+        _terminate_process_tree(process)
 
     def _init_submodules(self, target: Path, progress: ProgressCallback) -> None:
         if not (target / ".gitmodules").is_file():
@@ -1907,7 +2029,152 @@ class ModelInstaller:
             return None
         return completed.stdout.strip() or None
 
+    def _should_isolate_resource_download(self) -> bool:
+        """是否把资源下载放进独立子进程执行。
+
+        生产环境始终使用子进程，用户点击停止时可以直接强杀子进程树，不会被
+        huggingface_hub / urllib 阻塞的 socket 读取卡住。单元测试会注入
+        ``_download_resource`` / ``_hf_module`` 等替身，这些情况保持进程内
+        调用，避免破坏用替身精确断言参数和重试次数的测试。
+        """
+
+        if type(self) is not ModelInstaller:
+            return False
+        overrides = (
+            "_download_resource",
+            "_download_hf_snapshot_local",
+            "_download_hf_snapshot_cache",
+            "_download_hf_files",
+            "_download_modelscope_cache",
+            "_download_url_zip_extract",
+            "_download_ffmpeg_shared_zip",
+            "_download_file_to_path",
+            "_hf_module",
+            "_run_command",
+            "_run_git_command",
+            "_ensure_source",
+            "_ensure_environment",
+            "_install_dependencies",
+        )
+        return not any(name in self.__dict__ for name in overrides)
+
+    def _download_resource_with_isolation(
+        self, resource: dict, progress: ProgressCallback
+    ) -> None:
+        self._check_cancelled()
+        if not self._should_isolate_resource_download():
+            self._download_resource(resource, progress)
+            return
+        self._download_resource_in_subprocess(resource, progress)
+
+    def _download_resource_in_subprocess(
+        self, resource: dict, progress: ProgressCallback
+    ) -> None:
+        self._check_cancelled()
+        payload = {
+            "repo_root": str(self.repo_root),
+            "resource": resource,
+            "source_config": self._source_config.to_dict(),
+            "hf_token": self._hf_token,
+        }
+        worker_script = Path(__file__).with_name("model_download_worker.py")
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        try:
+            process = subprocess.Popen(
+                [sys.executable, str(worker_script)],
+                cwd=str(self.repo_root),
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                start_new_session=(os.name != "nt"),
+            )
+        except OSError as exc:
+            raise ModelInstallError(f"无法启动资源下载子进程: {exc}") from exc
+
+        if not self._cancel.register(process):
+            self._close_download_process(process)
+            raise ModelInstallCancelledError("已取消安装")
+
+        stderr_tail: deque[str] = deque(maxlen=40)
+
+        def drain_stderr() -> None:
+            stream = process.stderr
+            if stream is None:
+                return
+            try:
+                for raw in stream:
+                    line = raw.rstrip()
+                    if line:
+                        stderr_tail.append(line)
+            except (OSError, ValueError):
+                pass
+
+        stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
+        stderr_thread.start()
+        done = False
+        error_message: str | None = None
+        try:
+            try:
+                if process.stdin is not None:
+                    process.stdin.write(json.dumps(payload, ensure_ascii=False))
+                    process.stdin.close()
+            except (OSError, ValueError):
+                pass
+            assert process.stdout is not None
+            for raw_line in process.stdout:
+                if self._cancel.is_set():
+                    raise ModelInstallCancelledError("已取消安装")
+                line = raw_line.strip()
+                if not line or not line.startswith("{"):
+                    continue
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                message_type = message.get("type")
+                if message_type == "progress":
+                    event_data = message.get("event")
+                    if isinstance(event_data, dict):
+                        progress(InstallProgress(**event_data))
+                elif message_type == "error":
+                    error_message = str(message.get("message") or "资源下载子进程失败")
+                elif message_type == "done":
+                    done = True
+            return_code = process.wait()
+        finally:
+            if process.poll() is None:
+                self._terminate_process(process)
+            self._cancel.unregister(process)
+            stderr_thread.join(timeout=1.0)
+            self._close_download_process(process)
+        if self._cancel.is_set():
+            raise ModelInstallCancelledError("已取消安装")
+        if error_message:
+            raise ModelInstallError(error_message)
+        if return_code != 0 or not done:
+            detail = "；".join(list(stderr_tail)[-5:]) or "无输出"
+            raise ModelInstallError(f"资源下载子进程失败（退出码 {return_code}）: {detail}")
+
+    @staticmethod
+    def _close_download_process(process: subprocess.Popen) -> None:
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
+
     def _download_resource(self, resource: dict, progress: ProgressCallback) -> None:
+        self._check_cancelled()
         kind = resource["kind"]
         # 镜像加速开启且资源声明了 ModelScope 等价仓库时，优先直连国内源。
         # 换源失败不能拖垮整次安装：提示一条中文状态后继续走原有 HF 路径。
@@ -1915,7 +2182,10 @@ class ModelInstaller:
             try:
                 self._download_modelscope_snapshot(resource, progress)
                 return
+            except ModelInstallCancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001 - 任何换源失败都回退 HF
+                self._check_cancelled()
                 LOGGER.warning(
                     "ModelScope 下载失败，回退 Hugging Face 源（%s）：%s",
                     resource.get("repo_id"),
@@ -2006,6 +2276,7 @@ class ModelInstaller:
         with urlopen(request, timeout=timeout) as response, destination.open("wb") as output:
             total = self._response_content_length(response)
             while True:
+                self._check_cancelled()
                 chunk = response.read(1024 * 1024)
                 if not chunk:
                     break
@@ -2029,8 +2300,16 @@ class ModelInstaller:
         )
 
     @staticmethod
-    def _directory_usage(directory: Path) -> tuple[int, int]:
-        """统计目录内容量（字节数、文件数），按 inode 去重硬链接/符号链接。"""
+    def _directory_usage(
+        directory: Path,
+        path_filter: Callable[[str], bool] | None = None,
+    ) -> tuple[int, int]:
+        """统计目录内容量（字节数、文件数），按 inode 去重硬链接/符号链接。
+
+        ``path_filter`` 接收相对目录的 POSIX 路径，用于只统计本次资源真正需要的
+        文件：目录里可能混有别的模型文件或 huggingface_hub 的 ``.cache`` 临时
+        下载文件，全部算入会让进度在真正完成前就顶到分母并卡在 99%。
+        """
 
         total = 0
         files = 0
@@ -2040,8 +2319,12 @@ class ModelInstaller:
                 try:
                     if not path.is_file():
                         continue
+                    if path_filter is not None:
+                        relative = path.relative_to(directory).as_posix()
+                        if not path_filter(relative):
+                            continue
                     info = path.stat()
-                except OSError:
+                except (OSError, ValueError):
                     continue
                 inode = (getattr(info, "st_dev", 0), getattr(info, "st_ino", 0))
                 if inode != (0, 0):
@@ -2065,12 +2348,15 @@ class ModelInstaller:
         interval: float = 2.0,
         total_bytes: int | None = None,
         baseline_bytes: int = 0,
+        path_filter: Callable[[str], bool] | None = None,
     ) -> Iterator[None]:
         """后台轮询目录体积，为不暴露进度的 snapshot_download 提供粗略反馈。
 
         total_bytes 已知时按字节占比写入 fraction（状态列可显示百分比），
         未知时退回“已写入 X（N 个文件）”的旧口径。
         baseline_bytes 用于共享缓存目录：只有基线之后的增量才算本次下载量。
+        path_filter 只统计本次资源需要的文件，排除共享目录里的其它资源与
+        huggingface_hub 的 .cache 临时下载文件。
         """
 
         baseline = max(0, int(baseline_bytes or 0))
@@ -2081,7 +2367,7 @@ class ModelInstaller:
 
         def poll() -> None:
             while not stop.wait(interval):
-                usage = self._directory_usage(directory)
+                usage = self._directory_usage(directory, path_filter)
                 if usage == last[0]:
                     continue
                 last[0] = usage
@@ -2108,7 +2394,7 @@ class ModelInstaller:
         finally:
             stop.set()
             thread.join(timeout=5)
-        size, files = self._directory_usage(directory)
+        size, files = self._directory_usage(directory, path_filter)
         size = max(0, size - baseline)
         progress(
             InstallProgress(
@@ -2185,6 +2471,9 @@ class ModelInstaller:
                     progress,
                     label="下载官方压缩资源",
                 )
+            except ModelInstallCancelledError:
+                partial_path.unlink(missing_ok=True)
+                raise
             except Exception as exc:
                 partial_path.unlink(missing_ok=True)
                 raise ModelInstallError(f"下载官方压缩资源失败: {resource['url']}: {exc}") from exc
@@ -2227,6 +2516,9 @@ class ModelInstaller:
                     progress,
                     label="下载 FFmpeg shared runtime",
                 )
+            except ModelInstallCancelledError:
+                partial_path.unlink(missing_ok=True)
+                raise
             except Exception as exc:
                 partial_path.unlink(missing_ok=True)
                 raise ModelInstallError(f"下载 FFmpeg shared runtime 失败: {resource['url']}: {exc}") from exc
@@ -2286,8 +2578,44 @@ class ModelInstaller:
             kwargs["token"] = self._hf_token
         return kwargs
 
+    def _hf_source_label(self) -> str:
+        """返回当前权重源的展示文案，开启镜像加速时明确显示命中镜像。"""
+
+        endpoint = self._hf_source_kwargs().get("endpoint")
+        if endpoint:
+            return f"从 Hugging Face 镜像（{endpoint}）下载"
+        return "从 Hugging Face 下载"
+
+    @staticmethod
+    def _matches_resource_patterns(path: str, resource: Mapping) -> bool:
+        """与 huggingface_hub 的 allow_patterns / ignore_patterns 语义保持一致。"""
+
+        allow_patterns = resource.get("allow_patterns")
+        if allow_patterns and not any(
+            fnmatch.fnmatch(path, str(pattern)) for pattern in allow_patterns
+        ):
+            return False
+        ignore_patterns = resource.get("ignore_patterns")
+        if ignore_patterns and any(
+            fnmatch.fnmatch(path, str(pattern)) for pattern in ignore_patterns
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def _apply_pattern_kwargs(kwargs: dict, resource: Mapping) -> None:
+        """把清单里的文件过滤规则透传给 huggingface_hub。"""
+
+        allow_patterns = resource.get("allow_patterns")
+        if allow_patterns:
+            # 只取需要的文件，避免把整仓库（含训练权重）都拉下来
+            kwargs["allow_patterns"] = list(allow_patterns)
+        ignore_patterns = resource.get("ignore_patterns")
+        if ignore_patterns:
+            kwargs["ignore_patterns"] = list(ignore_patterns)
+
     def _hf_repo_total_bytes(self, resource: dict) -> int | None:
-        """查询仓库（按 allow_patterns 过滤后）的字节总量，供目录进度换算百分比。
+        """查询仓库（按 allow/ignore_patterns 过滤后）的字节总量，供目录进度换算百分比。
 
         查询失败（网络、权限、旧版 huggingface_hub）时返回 None，调用方退回
         无百分比的口径，保证进度增强不会阻断安装。
@@ -2298,7 +2626,6 @@ class ModelInstaller:
         except ImportError:
             return None
 
-        patterns = resource.get("allow_patterns")
         try:
             api = HfApi(**self._hf_source_kwargs())
             entries = api.list_repo_tree(
@@ -2312,9 +2639,7 @@ class ModelInstaller:
                 path = getattr(entry, "path", None)
                 if not isinstance(size, int) or size < 0:
                     continue
-                if patterns and isinstance(path, str) and not any(
-                    fnmatch.fnmatch(path, pattern) for pattern in patterns
-                ):
+                if isinstance(path, str) and not self._matches_resource_patterns(path, resource):
                     continue
                 total += size
         except Exception:  # 网络、权限或旧版 huggingface_hub 都退回无百分比口径
@@ -2325,20 +2650,30 @@ class ModelInstaller:
         _, snapshot_download = self._hf_module()
         target = self._safe_path(resource["target"])
         target.mkdir(parents=True, exist_ok=True)
-        progress(InstallProgress("weights", f"从 Hugging Face 下载 {resource['repo_id']} 到受管目录"))
+        source_label = self._hf_source_label()
+        progress(InstallProgress("weights", f"{source_label} {resource['repo_id']} 到受管目录"))
         kwargs = {
             "repo_id": resource["repo_id"],
             "local_dir": str(target),
         }
         if resource.get("revision"):
             kwargs["revision"] = resource["revision"]
+        self._apply_pattern_kwargs(kwargs, resource)
         kwargs.update(self._hf_source_kwargs())
+
+        def local_path_filter(relative_path: str) -> bool:
+            # 排除 huggingface_hub 的 .cache 临时下载文件与别的资源文件
+            if ".cache" in relative_path.split("/"):
+                return False
+            return self._matches_resource_patterns(relative_path, resource)
+
         with self._directory_progress(
             progress,
-            label=f"从 Hugging Face 下载 {resource['repo_id']}",
+            label=f"{source_label} {resource['repo_id']}",
             step="weights",
             directory=target,
             total_bytes=self._hf_repo_total_bytes(resource),
+            path_filter=local_path_filter,
         ):
             snapshot_download(**kwargs)
 
@@ -2346,23 +2681,27 @@ class ModelInstaller:
         _, snapshot_download = self._hf_module()
         cache_dir = self._safe_path(resource["cache_dir"])
         cache_dir.mkdir(parents=True, exist_ok=True)
-        progress(InstallProgress("weights", f"写入 Hugging Face 缓存 {resource['repo_id']}"))
+        endpoint = self._hf_source_kwargs().get("endpoint")
+        cache_label = (
+            f"从 Hugging Face 镜像（{endpoint}）写入缓存"
+            if endpoint
+            else "写入 Hugging Face 缓存"
+        )
+        progress(InstallProgress("weights", f"{cache_label} {resource['repo_id']}"))
         kwargs = {
             "repo_id": resource["repo_id"],
             "cache_dir": str(cache_dir),
         }
         if resource.get("revision"):
             kwargs["revision"] = resource["revision"]
-        if resource.get("allow_patterns"):
-            # 只取需要的文件，避免把整仓库（含训练权重）都拉下来
-            kwargs["allow_patterns"] = list(resource["allow_patterns"])
+        self._apply_pattern_kwargs(kwargs, resource)
         kwargs.update(self._hf_source_kwargs())
         # 只统计当前仓库的缓存子树：cache_dir 可能被多个模型共享，
         # 统计整个 cache_dir 会把别的模型已写入的体积算进来（R-31）
         repo_cache_dir = cache_dir / f"models--{resource['repo_id'].replace('/', '--')}"
         with self._directory_progress(
             progress,
-            label=f"写入 Hugging Face 缓存 {resource['repo_id']}",
+            label=f"{cache_label} {resource['repo_id']}",
             step="weights",
             directory=repo_cache_dir,
             total_bytes=self._hf_repo_total_bytes(resource),
@@ -2576,6 +2915,7 @@ class ModelInstaller:
                     mode = "ab" if written else "wb"
                     with part.open(mode) as output:
                         while True:
+                            self._check_cancelled()
                             chunk = response.read(MODELSCOPE_DOWNLOAD_CHUNK_SIZE)
                             if not chunk:
                                 break
@@ -2587,12 +2927,15 @@ class ModelInstaller:
                         f"ModelScope 文件大小与清单不一致: {part.name}（{written}/{size}）"
                     )
                 return written
+            except ModelInstallCancelledError:
+                raise
             except Exception as exc:  # noqa: BLE001 - 网络层异常种类多，统一重试
+                self._check_cancelled()
                 last_error = exc
                 written = part.stat().st_size if part.is_file() else 0
                 if attempt >= MODELSCOPE_DOWNLOAD_ATTEMPTS:
                     break
-                time.sleep(MODELSCOPE_DOWNLOAD_RETRY_DELAY_SECONDS * attempt)
+                self._sleep_or_cancel(MODELSCOPE_DOWNLOAD_RETRY_DELAY_SECONDS * attempt)
         raise ModelInstallError(f"ModelScope 文件下载失败: {part.name}: {last_error}") from last_error
 
     def _download_modelscope_snapshot(self, resource: Mapping, progress: ProgressCallback) -> None:
@@ -2614,14 +2957,12 @@ class ModelInstaller:
         label = f"从 ModelScope 下载 {repo_id}"
         progress(InstallProgress("weights", f"{label}（正在读取文件列表）"))
         files = self._modelscope_repo_files(repo_id, revision)
-        patterns = [str(pattern) for pattern in (resource.get("allow_patterns") or [])]
-        if patterns:
-            # 与 HF 路径语义一致：allow_patterns 用 fnmatch 过滤仓库相对路径
-            files = [
-                (path, size)
-                for path, size in files
-                if any(fnmatch.fnmatch(path, pattern) for pattern in patterns)
-            ]
+        # 与 HF 路径语义一致：allow_patterns / ignore_patterns 用 fnmatch 过滤仓库相对路径
+        files = [
+            (path, size)
+            for path, size in files
+            if self._matches_resource_patterns(path, resource)
+        ]
         if not files:
             raise ModelInstallError(f"ModelScope 仓库没有匹配的文件: {repo_id}")
         root = self._modelscope_snapshot_root(resource)
@@ -2654,6 +2995,7 @@ class ModelInstaller:
             report()
 
         for path, size in files:
+            self._check_cancelled()
             destination = root.joinpath(*path.split("/"))
             destination.parent.mkdir(parents=True, exist_ok=True)
             if size and destination.is_file() and destination.stat().st_size == size:
@@ -3020,6 +3362,7 @@ class ModelInstaller:
         progress: ProgressCallback,
         env: dict[str, str] | None = None,
     ) -> None:
+        self._check_cancelled()
         try:
             process = subprocess.Popen(
                 args,
@@ -3030,16 +3373,33 @@ class ModelInstaller:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                start_new_session=(os.name != "nt"),
             )
         except OSError as exc:
             raise ModelInstallError(f"无法执行安装命令 {args[0]}: {exc}") from exc
 
-        assert process.stdout is not None
-        for line in process.stdout:
-            line = line.rstrip()
-            if line:
-                progress(InstallProgress("command", line))
-        return_code = process.wait()
+        if not self._cancel.register(process):
+            if process.stdout is not None:
+                process.stdout.close()
+            raise ModelInstallCancelledError("已取消安装")
+        return_code: int | None = None
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                if self._cancel.is_set():
+                    raise ModelInstallCancelledError("已取消安装")
+                line = line.rstrip()
+                if line:
+                    progress(InstallProgress("command", line))
+            return_code = process.wait()
+        finally:
+            self._cancel.unregister(process)
+            if process.poll() is None:
+                self._terminate_process(process)
+            if process.stdout is not None:
+                process.stdout.close()
+        if self._cancel.is_set():
+            raise ModelInstallCancelledError("已取消安装")
         if return_code != 0:
             raise ModelInstallError(f"安装命令失败（退出码 {return_code}）: {' '.join(args)}")
 
@@ -3076,6 +3436,8 @@ class ModelInstallManager:
         self._order: list[str] = []
         self._active_job_id: str | None = None
         self._cancelled_jobs: set[str] = set()
+        self._active_cancel: _InstallCancellation | None = None
+        self._active_done: threading.Event | None = None
 
     def start(
         self,
@@ -3162,6 +3524,8 @@ class ModelInstallManager:
                 job_id, hf_token, main_loop = self._queue.popleft()
                 self._active_job_id = job_id
                 self._loop = main_loop
+                self._active_cancel = _InstallCancellation()
+                self._active_done = threading.Event()
                 # 出队即视为开始执行，避免快照里出现 queued 却查不到排队位次的空档
                 self._update(
                     job_id,
@@ -3172,14 +3536,18 @@ class ModelInstallManager:
                     progress=_progress_snapshot(None, "开始处理模型资源"),
                 )
             try:
-                self._run_job(job_id, hf_token)
+                self._run_job(job_id, hf_token, self._active_cancel)
             except Exception:  # worker 不能因为单个作业异常退出
                 LOGGER.exception("模型资源任务队列消费失败: %s", job_id)
             finally:
                 with self._condition:
+                    if self._active_done is not None:
+                        self._active_done.set()
                     if self._active_job_id == job_id:
                         self._active_job_id = None
                     self._loop = None
+                    self._active_cancel = None
+                    self._active_done = None
 
     def get(self, job_id: str) -> dict | None:
         with self._lock:
@@ -3201,43 +3569,87 @@ class ModelInstallManager:
             return self._snapshot(job)
 
     def cancel(self, job_id: str) -> dict | None:
+        token: _InstallCancellation | None = None
+        done_event: threading.Event | None = None
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
                 return None
             if job["state"] in {"succeeded", "failed", "cancelled"}:
                 return self._snapshot(job)
-            self._cancelled_jobs.add(job_id)
             if job["state"] == "queued":
                 self._queue = deque(item for item in self._queue if item[0] != job_id)
-                job["state"] = "cancelled"
-                job["step"] = "cancelled"
-                job["message"] = "已取消安装"
-                job["progress"] = _progress_snapshot(None, "已取消安装")
-                job["finished_at"] = _utc_now()
-            else:
-                job["message"] = "正在取消安装…"
-                job["progress"] = _progress_snapshot(
-                    job.get("progress", {}).get("fraction")
-                    if isinstance(job.get("progress"), dict)
-                    else None,
-                    "正在取消安装…",
+                self._mark_cancelled_locked(job)
+                return self._snapshot(job)
+            self._cancelled_jobs.add(job_id)
+            job["message"] = "正在取消安装…"
+            job["progress"] = _progress_snapshot(
+                job.get("progress", {}).get("fraction")
+                if isinstance(job.get("progress"), dict)
+                else None,
+                "正在取消安装…",
+            )
+            if self._active_job_id == job_id:
+                token = self._active_cancel
+                done_event = self._active_done
+        # 先强杀下载/命令子进程树，再等后台任务收尾。taskkill /T /F 会连同
+        # git-remote-https、pip 下载器、Python 下载 worker 的子进程一起结束。
+        if token is not None:
+            token.cancel()
+        if done_event is not None:
+            done_event.wait(timeout=INSTALL_CANCEL_SETTLE_TIMEOUT_SECONDS)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job["state"] not in {"succeeded", "failed", "cancelled"}:
+                LOGGER.warning(
+                    "取消任务 %s 后 %.1fs 内后台线程尚未收尾，强制标记为已取消",
+                    job_id,
+                    INSTALL_CANCEL_SETTLE_TIMEOUT_SECONDS,
                 )
+                self._mark_cancelled_locked(job)
             return self._snapshot(job)
 
-    def _run_job(self, job_id: str, hf_token: str | None = None) -> None:
-        self._update(
-            job_id,
-            state="running",
-            step="check",
-            started_at=_utc_now(),
-            message="开始处理模型资源",
-            progress=_progress_snapshot(None, "开始处理模型资源"),
+    def _mark_cancelled_locked(self, job: dict) -> None:
+        if job["state"] in {"succeeded", "failed", "cancelled"}:
+            return
+        job.update(
+            state="cancelled",
+            step="cancelled",
+            message="已取消安装",
+            error=None,
+            progress=_progress_snapshot(None, "已取消安装"),
+            finished_at=_utc_now(),
         )
+        line = f"[{_utc_now()}] [{job['model_id']}] {job['message']}"
+        job["logs"].append(line)
+        self._append_log(line)
+
+    def _run_job(
+        self,
+        job_id: str,
+        hf_token: str | None = None,
+        cancel_token: _InstallCancellation | None = None,
+    ) -> None:
+        token = cancel_token or _InstallCancellation()
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None and job["state"] == "running":
+                job.update(
+                    state="running",
+                    step="check",
+                    started_at=_utc_now(),
+                    message="开始处理模型资源",
+                    progress=_progress_snapshot(None, "开始处理模型资源"),
+                )
 
         def progress(event: InstallProgress) -> None:
             with self._lock:
-                if job_id in self._cancelled_jobs:
+                if token.is_set() or job_id in self._cancelled_jobs:
+                    raise ModelInstallCancelledError("已取消安装")
+                job = self._jobs.get(job_id)
+                if job is not None and job["state"] in {"cancelled", "succeeded", "failed"}:
                     raise ModelInstallCancelledError("已取消安装")
             self._update(
                 job_id,
@@ -3269,49 +3681,57 @@ class ModelInstallManager:
                 mirror=mirror,
                 source_config=source_config,
                 hf_token=hf_token,
+                cancel_token=token,
             )
             if model.get("runtime_weight_policy") == "upstream_managed":
-                self._prefetch_official_weights(job_id, model)
+                self._prefetch_official_weights(job_id, model, token)
         except ModelInstallCancelledError:
-            self._update(
-                job_id,
-                state="cancelled",
-                step="cancelled",
-                message="已取消安装",
-                progress=_progress_snapshot(None, "已取消安装"),
-                finished_at=_utc_now(),
-                append_log=True,
-            )
+            self._mark_cancelled(job_id)
         except Exception as exc:  # keep the concrete error visible to the UI
-            LOGGER.exception("模型资源任务失败: %s", job_id)
-            # 有些异常（例如 httpx.ReadTimeout）的字符串表示是空串；直接透传会让
-            # 任务消息和 error 都变成空，用户完全看不到失败原因，必须兜底成可读文案。
-            failure_message = str(exc) or f"任务失败（{type(exc).__name__}）"
-            self._update(
-                job_id,
-                state="failed",
-                step="failed",
-                message=failure_message,
-                error=failure_message,
-                progress=_progress_snapshot(None, failure_message),
-                finished_at=_utc_now(),
-                append_log=True,
-            )
+            if token.is_set() or job_id in self._cancelled_jobs:
+                self._mark_cancelled(job_id)
+            else:
+                LOGGER.exception("模型资源任务失败: %s", job_id)
+                # 有些异常（例如 httpx.ReadTimeout）的字符串表示是空串；直接透传会让
+                # 任务消息和 error 都变成空，用户完全看不到失败原因，必须兜底成可读文案。
+                failure_message = str(exc) or f"任务失败（{type(exc).__name__}）"
+                self._update(
+                    job_id,
+                    state="failed",
+                    step="failed",
+                    message=failure_message,
+                    error=failure_message,
+                    progress=_progress_snapshot(None, failure_message),
+                    finished_at=_utc_now(),
+                    append_log=True,
+                )
         else:
-            self._update(
-                job_id,
-                state="succeeded",
-                step="done",
-                message="模型资源已准备完成",
-                progress=_progress_snapshot(1.0, "模型资源已准备完成"),
-                finished_at=_utc_now(),
-                append_log=True,
-            )
+            if token.is_set() or job_id in self._cancelled_jobs:
+                self._mark_cancelled(job_id)
+            else:
+                self._update(
+                    job_id,
+                    state="succeeded",
+                    step="done",
+                    message="模型资源已准备完成",
+                    progress=_progress_snapshot(1.0, "模型资源已准备完成"),
+                    finished_at=_utc_now(),
+                    append_log=True,
+                )
         finally:
             with self._lock:
+                self._cancelled_jobs.discard(job_id)
                 if self._active_job_id == job_id:
                     self._active_job_id = None
+                if self._active_done is not None:
+                    self._active_done.set()
                 self._loop = None
+
+    def _mark_cancelled(self, job_id: str) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                self._mark_cancelled_locked(job)
 
     def _prefetch_weight_usage(self, model: dict) -> tuple[Path, int]:
         """返回权重预取期间用于估算写入量的目录与基线字节数。
@@ -3336,7 +3756,12 @@ class ModelInstallManager:
         baseline = ModelInstaller._directory_usage(watch_dir)[0] if watch_dir.exists() else 0
         return watch_dir, baseline
 
-    def _prefetch_official_weights(self, job_id: str, model: dict) -> None:
+    def _prefetch_official_weights(
+        self,
+        job_id: str,
+        model: dict,
+        cancel_token: _InstallCancellation | None = None,
+    ) -> None:
         """对 upstream_managed 模型，安装完成后立即预取官方权重。
 
         权重由官方运行时在首次加载时下载；这里在安装任务内主动触发一次
@@ -3345,6 +3770,9 @@ class ModelInstallManager:
         但用户至少能看到“已写入多少”而不是一条固定文案）。
         只有 warmup 成功后才写入权重标记；失败则不写，状态回落为未安装。
         """
+        token = cancel_token or _InstallCancellation()
+        if token.is_set():
+            raise ModelInstallCancelledError("已取消安装")
         if self._prefetch is None or self._loop is None:
             raise ModelInstallError("缺少权重预取环境，无法确认模型权重是否可用")
         initial_message = "正在预取官方权重，首次会下载并加载…"
@@ -3366,7 +3794,9 @@ class ModelInstallManager:
         # 用户既看不到进度也等不到结果。
         last_growth_at = time.monotonic()
         while not future.done():
-            time.sleep(2.0)
+            if token.wait(2.0):
+                future.cancel()
+                raise ModelInstallCancelledError("已取消安装")
             previous = written
             if watch_dir.exists():
                 written = max(0, ModelInstaller._directory_usage(watch_dir)[0] - baseline)
@@ -3394,6 +3824,9 @@ class ModelInstallManager:
                     None, message, transferred_bytes=written, bytes_per_second=speed
                 ),
             )
+        if token.is_set():
+            future.cancel()
+            raise ModelInstallCancelledError("已取消安装")
         future.result()
         done_message = "官方权重预取完成"
         self._update(
