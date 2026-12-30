@@ -1275,6 +1275,12 @@ class ModelInstaller:
         # pip 索引测速结果缓存：(单调时钟, 排序后的地址)。同一次安装内复用，
         # 避免每条依赖命令都重新探测一遍。
         self._pip_index_cache: tuple[float, list[str]] | None = None
+        # 当前模型的内部服务虚拟环境解释器，由 run() 在准备环境后记录。
+        # 资源下载子进程需要优先使用它（里面装有 huggingface_hub 等模型依赖），
+        # 而不是 Gateway 自身的解释器。
+        self._model_python_path: Path | None = None
+        # 解释器是否可导入指定模块的探测缓存，同一次安装内复用。
+        self._python_module_cache: dict[tuple[str, str], bool] = {}
 
     def _check_cancelled(self) -> None:
         if self._cancel.is_set():
@@ -1303,6 +1309,7 @@ class ModelInstaller:
         self._check_cancelled()
         self._source_config = self._resolve_source_config(mirror, source_config)
         self._pip_index_cache = None
+        self._python_module_cache = {}
 
         # Hugging Face 的 xet 传输在部分网络下会长时间卡住（并发被压到 1、
         # 反复重试却不落盘）。默认关闭，改用普通 HTTPS 下载；如需启用可显式
@@ -1323,9 +1330,11 @@ class ModelInstaller:
         env_config = plan.get("environment")
         env_ready = True
         python_path = None
+        self._model_python_path = None
         if env_config:
             venv_dir = self._safe_path(env_config["venv_dir"])
             python_path = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            self._model_python_path = python_path
             env_ready = python_path.is_file()
 
         missing_paths = [
@@ -2067,6 +2076,112 @@ class ModelInstaller:
             return
         self._download_resource_in_subprocess(resource, progress)
 
+    @staticmethod
+    def _resource_needs_huggingface_hub(resource: Mapping) -> bool:
+        return resource.get("kind") in {"hf_snapshot_local", "hf_snapshot_cache", "hf_files"}
+
+    def _python_has_module(self, python: str, module: str) -> bool:
+        """探测解释器能否导入指定模块；结果在同一次安装内缓存。"""
+
+        key = (str(Path(python).resolve()), module)
+        cached = self._python_module_cache.get(key)
+        if cached is not None:
+            return cached
+        try:
+            completed = subprocess.run(
+                [python, "-c", f"import {module}"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            has_module = False
+        else:
+            has_module = completed.returncode == 0
+        self._python_module_cache[key] = has_module
+        return has_module
+
+    def _service_venv_pythons(self) -> list[str]:
+        """列出仓库内各模型服务虚拟环境的解释器，作为依赖回退候选。"""
+
+        services_dir = self.repo_root / "services"
+        relative = ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        candidates: list[str] = []
+        try:
+            entries = sorted(services_dir.glob(f"*/.venv/{relative}"))
+        except OSError:
+            return candidates
+        for entry in entries:
+            if entry.is_file():
+                candidates.append(str(entry))
+        return candidates
+
+    def _resource_download_python(self, resource: Mapping) -> str:
+        """为资源下载子进程选择解释器。
+
+        Gateway 自身环境只保证运行 Gateway，不包含 huggingface_hub；真正需要
+        HF 下载工具时优先使用当前模型服务的虚拟环境解释器，其次才是已安装
+        huggingface_hub 的其他解释器，最后才回退到 Gateway 当前解释器。
+        """
+
+        if not self._resource_needs_huggingface_hub(resource):
+            return sys.executable
+        candidates: list[str] = []
+        if self._model_python_path is not None and self._model_python_path.is_file():
+            candidates.append(str(self._model_python_path))
+        candidates.append(sys.executable)
+        candidates.extend(self._service_venv_pythons())
+        seen: set[str] = set()
+        for candidate in candidates:
+            normalized = os.path.normcase(str(Path(candidate).resolve()))
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            if self._python_has_module(candidate, "huggingface_hub"):
+                return candidate
+        if self._model_python_path is not None and self._model_python_path.is_file():
+            return str(self._model_python_path)
+        return sys.executable
+
+    def _download_worker_env(self) -> dict[str, str]:
+        """构造资源下载子进程环境。
+
+        - 显式注入 UTF-8 与无缓冲变量，避免 Windows 默认 GBK 管道编码炸中文日志；
+        - 把 bobogen-gateway 加入 PYTHONPATH，服务 venv 解释器也能导入 worker 依赖；
+        - 透传父进程代理变量，并同步当前下载加速配置的 HF/ModelScope 端点；
+        - 关闭 tqdm / HF 进度条，避免回车刷新刷屏塞满管道。
+        """
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        env["TQDM_DISABLE"] = "1"
+        env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        env.setdefault("HF_HUB_DISABLE_XET", "1")
+        gateway_root = str(Path(__file__).resolve().parents[2])
+        existing_pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            gateway_root
+            if not existing_pythonpath
+            else gateway_root + os.pathsep + existing_pythonpath
+        )
+        if self._source_config.modelscope_enabled:
+            if self._source_config.hf_endpoint:
+                env["HF_ENDPOINT"] = self._source_config.hf_endpoint
+            if self._source_config.modelscope_domain:
+                env["MODELSCOPE_DOMAIN"] = self._source_config.modelscope_domain
+        else:
+            # 关闭加速时清理可能从父环境继承的旧端点，保持与进程内直连一致。
+            env.pop("HF_ENDPOINT", None)
+            env.pop("MODELSCOPE_DOMAIN", None)
+        add_no_proxy_hosts(
+            env,
+            url_hostnames(env.get("HF_ENDPOINT"), env.get("MODELSCOPE_DOMAIN")),
+        )
+        return env
+
     def _download_resource_in_subprocess(
         self, resource: dict, progress: ProgressCallback
     ) -> None:
@@ -2078,12 +2193,11 @@ class ModelInstaller:
             "hf_token": self._hf_token,
         }
         worker_script = Path(__file__).with_name("model_download_worker.py")
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
+        env = self._download_worker_env()
+        python_executable = self._resource_download_python(resource)
         try:
             process = subprocess.Popen(
-                [sys.executable, str(worker_script)],
+                [python_executable, str(worker_script)],
                 cwd=str(self.repo_root),
                 env=env,
                 stdin=subprocess.PIPE,
@@ -3438,6 +3552,7 @@ class ModelInstallManager:
         self._cancelled_jobs: set[str] = set()
         self._active_cancel: _InstallCancellation | None = None
         self._active_done: threading.Event | None = None
+        self._shutting_down = False
 
     def start(
         self,
@@ -3472,6 +3587,8 @@ class ModelInstallManager:
             hf_token = self._huggingface_token_store.get()
 
         with self._lock:
+            if self._shutting_down:
+                raise ModelInstallError("服务正在关闭，无法开始新的安装任务")
             job_id = f"model-{uuid.uuid4().hex[:12]}"
             now = _utc_now()
             job = {
@@ -3519,8 +3636,10 @@ class ModelInstallManager:
 
         while True:
             with self._condition:
-                while not self._queue:
+                while not self._queue and not self._shutting_down:
                     self._condition.wait()
+                if not self._queue:
+                    return
                 job_id, hf_token, main_loop = self._queue.popleft()
                 self._active_job_id = job_id
                 self._loop = main_loop
@@ -3610,6 +3729,29 @@ class ModelInstallManager:
                 )
                 self._mark_cancelled_locked(job)
             return self._snapshot(job)
+
+    def shutdown(self) -> None:
+        """网关关闭时清理仍在运行的下载/命令子进程树与排队任务。
+
+        独立下载 worker 与 git/pip 命令都登记在取消令牌里；进程退出前遍历强杀
+        可避免重启后残留孤儿进程占着模型缓存 .lock 文件。可重复调用。
+        """
+
+        token: _InstallCancellation | None = None
+        done_event: threading.Event | None = None
+        with self._condition:
+            self._shutting_down = True
+            self._queue.clear()
+            for job in self._jobs.values():
+                if job["state"] == "queued":
+                    self._mark_cancelled_locked(job)
+            token = self._active_cancel
+            done_event = self._active_done
+            self._condition.notify_all()
+        if token is not None:
+            token.cancel()
+        if done_event is not None:
+            done_event.wait(timeout=INSTALL_CANCEL_SETTLE_TIMEOUT_SECONDS)
 
     def _mark_cancelled_locked(self, job: dict) -> None:
         if job["state"] in {"succeeded", "failed", "cancelled"}:

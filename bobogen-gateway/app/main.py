@@ -1,4 +1,6 @@
 import asyncio
+import atexit
+from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI
@@ -106,7 +108,7 @@ def create_app() -> FastAPI:
                 pass
             raise
 
-    app.state.model_install_manager = ModelInstallManager(
+    install_manager = ModelInstallManager(
         REPO_ROOT,
         MODEL_CATALOG,
         log_path=INSTALLER_LOG,
@@ -114,6 +116,19 @@ def create_app() -> FastAPI:
         huggingface_token_store=huggingface_token_store,
         prefetch=prefetch_model_weights,
     )
+    app.state.model_install_manager = install_manager
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            # 网关退出时终止所有仍在运行的下载/安装子进程树，避免重启后
+            # 残留孤儿进程占着模型缓存 .lock 文件。
+            install_manager.shutdown()
+
+    # 兜底：进程未走 ASGI lifespan（如直接退出/异常结束）时也执行清理。
+    atexit.register(install_manager.shutdown)
 
     app.include_router(clone_router)
     app.include_router(design_router)
@@ -128,4 +143,7 @@ def create_app() -> FastAPI:
         init_mcp(registry, manager)
         app.mount("/mcp", mcp_server.sse_app())
 
+    # 必须在所有 include_router/mount 之后设置：FastAPI 的 include_router 会
+    # 把子路由 lifespan 与当前值合并，提前设置会被默认 lifespan 再包一层。
+    app.router.lifespan_context = lifespan
     return app

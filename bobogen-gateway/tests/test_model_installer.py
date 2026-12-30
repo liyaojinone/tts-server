@@ -12,6 +12,7 @@ import pytest
 
 from app.config import REPO_ROOT
 from app.routers.management import MODEL_CATALOG, _detect_model
+from app.services.model_source import ModelSourceConfig
 from app.services.model_installer import (
     MODEL_INSTALL_PLANS,
     InstallProgress,
@@ -1855,3 +1856,187 @@ def test_hf_snapshot_local_progress_ignores_cache_and_unmatched_files(tmp_path, 
     assert completed.transferred_bytes == total
     assert completed.total_bytes == total
     assert "完成" in completed.message
+
+
+def test_hf_resource_subprocess_prefers_model_service_venv_over_gateway(tmp_path, monkeypatch):
+    installer = ModelInstaller(tmp_path)
+    installer._source_config = ModelSourceConfig.from_mapping({"modelscope_enabled": True})
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    model_python = (
+        tmp_path
+        / "services"
+        / "index-tts-2_5-service"
+        / ".venv"
+        / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    )
+    model_python.parent.mkdir(parents=True)
+    model_python.write_bytes(b"")
+    installer._model_python_path = model_python
+    # 模拟 Gateway 当前解释器没有 huggingface_hub，模型服务 venv 里有
+    monkeypatch.setattr(
+        installer,
+        "_python_has_module",
+        lambda python, module: Path(python) == model_python,
+    )
+    resource = {
+        "kind": "hf_snapshot_local",
+        "repo_id": "funasr/campplus",
+        "revision": "e4b6ede7ce16997aff4ae69fbca1f0175e2dafede",
+        "target": "models/index-tts-2_5/checkpoints/hf_cache",
+    }
+    assert installer._resource_download_python(resource) == str(model_python)
+
+    recorded: dict = {}
+
+    def fake_popen(args, **kwargs):
+        recorded["args"] = list(args)
+        recorded["env"] = dict(kwargs.get("env") or {})
+        raise OSError("stop before launch")
+
+    monkeypatch.setattr("app.services.model_installer.subprocess.Popen", fake_popen)
+    with pytest.raises(ModelInstallError, match="无法启动资源下载子进程"):
+        installer._download_resource_in_subprocess(resource, lambda event: None)
+    assert recorded["args"][0] == str(model_python)
+    assert Path(recorded["args"][1]).name == "model_download_worker.py"
+
+    worker_env = recorded["env"]
+    assert worker_env["PYTHONUTF8"] == "1"
+    assert worker_env["PYTHONIOENCODING"] == "utf-8"
+    assert worker_env["PYTHONUNBUFFERED"] == "1"
+    assert worker_env["TQDM_DISABLE"] == "1"
+    assert worker_env["HF_HUB_DISABLE_PROGRESS_BARS"] == "1"
+    gateway_root = Path(__file__).resolve().parents[1]
+    assert worker_env["PYTHONPATH"].split(os.pathsep)[0] == str(gateway_root)
+    assert worker_env["HTTPS_PROXY"] == "http://127.0.0.1:7890"
+    assert worker_env["HTTP_PROXY"] == "http://127.0.0.1:7890"
+    assert worker_env["HF_ENDPOINT"] == "https://hf-mirror.com"
+    assert worker_env["MODELSCOPE_DOMAIN"] == "www.modelscope.cn"
+    no_proxy = worker_env.get("NO_PROXY", "") + "," + worker_env.get("no_proxy", "")
+    assert "hf-mirror.com" in no_proxy
+    assert "www.modelscope.cn" in no_proxy
+
+
+def test_hf_resource_python_falls_back_to_other_service_venv_when_model_venv_missing(
+    tmp_path, monkeypatch
+):
+    installer = ModelInstaller(tmp_path)
+    fallback_python = (
+        tmp_path
+        / "services"
+        / "voxcpm-service"
+        / ".venv"
+        / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    )
+    fallback_python.parent.mkdir(parents=True)
+    fallback_python.write_bytes(b"")
+    monkeypatch.setattr(
+        installer,
+        "_python_has_module",
+        lambda python, module: Path(python) == fallback_python,
+    )
+    chosen = installer._resource_download_python({"kind": "hf_snapshot_cache"})
+    assert chosen == str(fallback_python)
+    # 非 HF 资源（ModelScope / 普通 URL）保持使用 Gateway 解释器
+    assert installer._resource_download_python({"kind": "modelscope_cache"}) == sys.executable
+    assert installer._resource_download_python({"kind": "url_zip_extract"}) == sys.executable
+
+
+def test_index_tts_2_5_mirror_resources_use_hf_mirror_endpoint():
+    mirror_resources = [
+        resource
+        for resource in MODEL_INSTALL_PLANS["index_tts_2_5"]["resources"]
+        if resource["repo_id"] in ("funasr/campplus", "nvidia/bigvgan_v2_22khz_80band_256x")
+    ]
+    assert len(mirror_resources) == 2
+    installer = ModelInstaller(Path("."))
+    installer._source_config = ModelSourceConfig.from_mapping({"modelscope_enabled": True})
+    for resource in mirror_resources:
+        assert installer._modelscope_mapping(resource) is None
+        assert installer._hf_source_kwargs() == {"endpoint": "https://hf-mirror.com"}
+
+
+def test_download_worker_env_clears_stale_mirror_when_acceleration_disabled(tmp_path, monkeypatch):
+    installer = ModelInstaller(tmp_path)
+    installer._source_config = ModelSourceConfig.from_mapping({"modelscope_enabled": False})
+    monkeypatch.setenv("HF_ENDPOINT", "https://stale-mirror.example")
+    monkeypatch.setenv("MODELSCOPE_DOMAIN", "stale.example")
+    env = installer._download_worker_env()
+    assert "HF_ENDPOINT" not in env
+    assert "MODELSCOPE_DOMAIN" not in env
+    assert env["PYTHONUTF8"] == "1"
+    assert env["TQDM_DISABLE"] == "1"
+
+
+def test_manager_shutdown_kills_active_download_worker_process(tmp_path, monkeypatch):
+    import socket
+    import threading
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(5)
+    port = server.getsockname()[1]
+    connected = threading.Event()
+    stop = threading.Event()
+
+    def serve() -> None:
+        server.settimeout(10.0)
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        connected.set()
+        try:
+            stop.wait(30.0)
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    model_id = "shutdown_download_worker_test"
+    monkeypatch.setitem(
+        MODEL_INSTALL_PLANS,
+        model_id,
+        {
+            "installation_marker": f"runtime/model-install-state/{model_id}.json",
+            "resources": [
+                {
+                    "kind": "url_zip_extract",
+                    "url": f"http://127.0.0.1:{port}/slow.zip",
+                    "cache_path": "runtime/model-download-cache/shutdown-slow.zip",
+                    "target": "runtime/shutdown-slow-target",
+                    "marker": "done.txt",
+                }
+            ],
+        },
+    )
+    manager = ModelInstallManager(
+        tmp_path,
+        [{"id": model_id, "required_paths": [], "runtime_weight_policy": "platform_managed"}],
+    )
+    try:
+        job = manager.start(model_id, "download")
+        assert connected.wait(timeout=15), "下载子进程未连接到测试服务器"
+
+        def active_download_pids() -> list[int]:
+            token = manager._active_cancel
+            if token is None:
+                return []
+            with token._lock:
+                return [process.pid for process in token._processes]
+
+        assert _wait_until(lambda: bool(active_download_pids()), timeout=5)
+        worker_pids = active_download_pids()
+        assert all(_pid_is_alive(pid) for pid in worker_pids)
+
+        manager.shutdown()
+        assert all(not _pid_is_alive(pid) for pid in worker_pids)
+        # 关闭后拒绝新任务，排队中的任务标记为已取消
+        assert manager.get(job["id"])["state"] == "cancelled"
+        with pytest.raises(ModelInstallError, match="服务正在关闭"):
+            manager.start(model_id, "download")
+    finally:
+        stop.set()
+        server.close()
