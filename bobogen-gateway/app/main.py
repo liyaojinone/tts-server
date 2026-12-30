@@ -1,3 +1,5 @@
+import asyncio
+
 import httpx
 from fastapi import FastAPI
 
@@ -74,27 +76,35 @@ def create_app() -> FastAPI:
     async def prefetch_model_weights(model_id: str) -> None:
         """让引擎的官方运行时真正下载/加载权重（upstream_managed 模型）。"""
         provider = registry.get_provider_by_model(model_id)
-        await manager.ensure_started(provider.provider_id)
-        base_url = provider.network.base_url.rstrip("/")
-        # 本机 Provider 通信不读代理环境（NO_PROXY 里的 [::1] 会让 httpx 抛 InvalidURL，R-40）
-        # 不用固定总超时：权重下载可能持续数小时，改由安装器按“体积是否还在增长”判停滞。
         try:
-            response = await warmup_provider(base_url, timeout=PREFETCH_WARMUP_TIMEOUT)
-        except httpx.TimeoutException as exc:
-            raise RuntimeError(
-                "权重预取失败：等待本机模型服务下载权重超时。请检查网络后重试，已下载的部分会续传。"
-            ) from exc
-        except httpx.TransportError as exc:
-            raise RuntimeError(
-                f"权重预取失败：无法连接本机模型服务（{type(exc).__name__}）。请稍后重试。"
-            ) from exc
-        if response.status_code == 404:
-            # 引擎未实现 warmup，权重仍会在首次实际使用时由官方机制加载。
-            return
-        if response.status_code >= 400:
-            raise RuntimeError(
-                f"权重预取失败: HTTP {response.status_code} {response.text[:200]}"
-            )
+            await manager.ensure_started(provider.provider_id)
+            base_url = provider.network.base_url.rstrip("/")
+            # 本机 Provider 通信不读代理环境（NO_PROXY 里的 [::1] 会让 httpx 抛 InvalidURL，R-40）
+            # 不用固定总超时：权重下载可能持续数小时，改由安装器按“体积是否还在增长”判停滞。
+            try:
+                response = await warmup_provider(base_url, timeout=PREFETCH_WARMUP_TIMEOUT)
+            except httpx.TimeoutException as exc:
+                raise RuntimeError(
+                    "权重预取失败：等待本机模型服务下载权重超时。请检查网络后重试，已下载的部分会续传。"
+                ) from exc
+            except httpx.TransportError as exc:
+                raise RuntimeError(
+                    f"权重预取失败：无法连接本机模型服务（{type(exc).__name__}）。请稍后重试。"
+                ) from exc
+            if response.status_code == 404:
+                # 引擎未实现 warmup，权重仍会在首次实际使用时由官方机制加载。
+                return
+            if response.status_code >= 400:
+                raise RuntimeError(
+                    f"权重预取失败: HTTP {response.status_code} {response.text[:200]}"
+                )
+        except asyncio.CancelledError:
+            # 用户取消安装：连同官方运行时下载进程一起停掉，避免后台继续占带宽。
+            try:
+                await manager.stop(provider.provider_id)
+            except Exception:  # noqa: BLE001 - 取消路径不能再抛出其他错误
+                pass
+            raise
 
     app.state.model_install_manager = ModelInstallManager(
         REPO_ROOT,

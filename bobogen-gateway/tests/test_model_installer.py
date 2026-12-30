@@ -1458,3 +1458,400 @@ def test_run_job_reports_fallback_message_when_exception_is_blank(tmp_path):
     assert final["state"] == "failed"
     assert final["message"] == "任务失败（RuntimeError）"
     assert final["error"] == "任务失败（RuntimeError）"
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+            return bool(ok and exit_code.value == 259)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+    except OSError:
+        return False
+    return True
+
+
+def _wait_until(predicate, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return bool(predicate())
+
+
+def test_index_tts_2_5_w2v_bert_download_excludes_conformer_shaw():
+    def w2v_resource(model_id: str) -> dict:
+        return next(
+            resource
+            for resource in MODEL_INSTALL_PLANS[model_id]["resources"]
+            if resource.get("repo_id") == "facebook/w2v-bert-2.0"
+        )
+
+    for model_id in ("index_tts_2", "index_tts_2_5"):
+        resource = w2v_resource(model_id)
+        assert resource["allow_patterns"] == ["*.json", "model.safetensors"]
+        assert "conformer_shaw.pt" in resource["ignore_patterns"]
+        assert ModelInstaller._matches_resource_patterns("config.json", resource) is True
+        assert ModelInstaller._matches_resource_patterns("preprocessor_config.json", resource) is True
+        assert ModelInstaller._matches_resource_patterns("model.safetensors", resource) is True
+        # 2.16 GiB 的训练产物绝不进入下载清单
+        assert ModelInstaller._matches_resource_patterns("conformer_shaw.pt", resource) is False
+        assert ModelInstaller._matches_resource_patterns("pytorch_model.bin", resource) is False
+        # IndexTTS 2.5 走 hf_snapshot_local，也必须有 ModelScope 加速映射
+        assert resource["modelscope"]["repo_id"] == "facebook/w2v-bert-2.0"
+
+
+def test_hf_snapshot_local_forwards_pattern_filters_and_mirror(tmp_path, monkeypatch):
+    from app.services.model_source import ModelSourceConfig
+
+    installer = ModelInstaller(tmp_path)
+    installer._source_config = ModelSourceConfig.from_mapping({"modelscope_enabled": True})
+    captured: dict[str, object] = {}
+    messages: list[str] = []
+
+    def snapshot_download(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(installer, "_hf_module", lambda: (None, snapshot_download))
+    monkeypatch.setattr(installer, "_hf_repo_total_bytes", lambda resource: None)
+
+    installer._download_hf_snapshot_local(
+        {
+            "kind": "hf_snapshot_local",
+            "repo_id": "facebook/w2v-bert-2.0",
+            "revision": "da985ba0987f70aaeb84a80f2851cfac8c697a7b",
+            "target": "models/index-tts-2_5/checkpoints/hf_cache/w2v-bert-2.0",
+            "allow_patterns": ["*.json", "model.safetensors"],
+            "ignore_patterns": ["conformer_shaw.pt", "*.pt", "*.ckpt", "*.bin"],
+        },
+        lambda event: messages.append(event.message),
+    )
+
+    assert captured["allow_patterns"] == ["*.json", "model.safetensors"]
+    assert captured["ignore_patterns"] == ["conformer_shaw.pt", "*.pt", "*.ckpt", "*.bin"]
+    assert captured["endpoint"] == "https://hf-mirror.com"
+    assert any("镜像（https://hf-mirror.com）" in message for message in messages), messages
+    # 日志不再在开启镜像时误报为直连官方 Hugging Face
+    assert not any("从 Hugging Face 下载 facebook/w2v-bert-2.0" in message for message in messages)
+
+
+def test_cancel_running_job_kills_process_tree_and_marks_cancelled_fast(tmp_path, monkeypatch):
+    model_id = "cancel_process_tree_test"
+    follow_up_id = "cancel_follow_up_test"
+    pidfile = tmp_path / "pids.txt"
+    script = (
+        "import os, pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "pathlib.Path(sys.argv[1]).write_text(f'{os.getpid()} {child.pid}')\n"
+        "time.sleep(60)\n"
+    )
+    venv_dir = tmp_path / "services/cancel-tree-test/.venv"
+    python_exe = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python_exe.parent.mkdir(parents=True)
+    python_exe.write_bytes(b"python")
+    (venv_dir / "pyvenv.cfg").write_text("home = test", encoding="utf-8")
+    monkeypatch.setitem(
+        MODEL_INSTALL_PLANS,
+        model_id,
+        {
+            "installation_marker": f"runtime/model-install-state/{model_id}.json",
+            "environment": {
+                "venv_dir": "services/cancel-tree-test/.venv",
+                "setup_commands": [[sys.executable, "-c", script, str(pidfile)]],
+            },
+            "resources": [],
+        },
+    )
+    monkeypatch.setitem(
+        MODEL_INSTALL_PLANS,
+        follow_up_id,
+        {
+            "installation_marker": f"runtime/model-install-state/{follow_up_id}.json",
+            "resources": [],
+        },
+    )
+    catalog = [
+        {"id": model_id, "required_paths": [], "runtime_weight_policy": "platform_managed"},
+        {"id": follow_up_id, "required_paths": [], "runtime_weight_policy": "platform_managed"},
+    ]
+    manager = ModelInstallManager(tmp_path, catalog)
+    job = manager.start(model_id, "download")
+    assert _wait_until(pidfile.exists, timeout=15), "子进程树未成功启动"
+    pids = [int(value) for value in pidfile.read_text(encoding="utf-8").split()]
+    assert all(_pid_is_alive(pid) for pid in pids)
+
+    started = time.monotonic()
+    cancelled = manager.cancel(job["id"])
+    elapsed = time.monotonic() - started
+
+    assert cancelled is not None
+    assert cancelled["state"] == "cancelled"
+    assert cancelled["message"] == "已取消安装"
+    assert elapsed < 2.0, f"取消耗时过长: {elapsed:.2f}s"
+    assert _wait_until(lambda: all(not _pid_is_alive(pid) for pid in pids), timeout=1.0)
+
+    # 取消后队列恢复可操作：立即提交下一个任务能正常跑完
+    follow_up = manager.start(follow_up_id, "download")
+    assert _wait_until(
+        lambda: (manager.get(follow_up["id"]) or {}).get("state") == "succeeded",
+        timeout=10,
+    ), manager.get(follow_up["id"])
+
+
+def test_cancel_download_job_kills_isolated_worker_process(tmp_path, monkeypatch):
+    import socket
+    import threading
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(5)
+    port = server.getsockname()[1]
+    connected = threading.Event()
+    stop = threading.Event()
+
+    def serve() -> None:
+        server.settimeout(10.0)
+        try:
+            conn, _ = server.accept()
+        except OSError:
+            return
+        connected.set()
+        try:
+            conn.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    if not conn.recv(4096):
+                        break
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    model_id = "cancel_download_worker_test"
+    monkeypatch.setitem(
+        MODEL_INSTALL_PLANS,
+        model_id,
+        {
+            "installation_marker": f"runtime/model-install-state/{model_id}.json",
+            "resources": [
+                {
+                    "kind": "url_zip_extract",
+                    "url": f"http://127.0.0.1:{port}/slow.zip",
+                    "cache_path": "runtime/model-download-cache/slow.zip",
+                    "target": "runtime/slow-download-target",
+                    "marker": "done.txt",
+                }
+            ],
+        },
+    )
+    manager = ModelInstallManager(
+        tmp_path,
+        [{"id": model_id, "required_paths": [], "runtime_weight_policy": "platform_managed"}],
+    )
+    try:
+        job = manager.start(model_id, "download")
+        assert connected.wait(timeout=15), "下载子进程未连接到测试服务器"
+
+        def active_download_pids() -> list[int]:
+            token = manager._active_cancel
+            if token is None:
+                return []
+            with token._lock:
+                return [process.pid for process in token._processes]
+
+        assert _wait_until(lambda: bool(active_download_pids()), timeout=5)
+        worker_pids = active_download_pids()
+        assert all(_pid_is_alive(pid) for pid in worker_pids)
+
+        started = time.monotonic()
+        cancelled = manager.cancel(job["id"])
+        elapsed = time.monotonic() - started
+
+        assert cancelled is not None
+        assert cancelled["state"] == "cancelled"
+        assert elapsed < 2.0, f"取消耗时过长: {elapsed:.2f}s"
+        assert _wait_until(
+            lambda: all(not _pid_is_alive(pid) for pid in worker_pids), timeout=1.0
+        )
+    finally:
+        stop.set()
+        server.close()
+
+
+def test_cancel_running_job_force_finishes_when_worker_does_not_stop(tmp_path, monkeypatch):
+    import threading
+
+    from app.services import model_installer as installer_module
+
+    monkeypatch.setattr(installer_module, "INSTALL_CANCEL_SETTLE_TIMEOUT_SECONDS", 0.2)
+    started = threading.Event()
+    release = threading.Event()
+    manager = ModelInstallManager(
+        tmp_path,
+        [{"id": "stuck_worker_test", "required_paths": [], "runtime_weight_policy": "platform_managed"}],
+    )
+
+    def blocking_run(*args, **kwargs):
+        started.set()
+        release.wait(timeout=10)
+
+    manager._installer.run = blocking_run  # type: ignore[assignment]
+    try:
+        job = manager.start("stuck_worker_test", "download")
+        assert started.wait(timeout=5)
+        begin = time.monotonic()
+        cancelled = manager.cancel(job["id"])
+        elapsed = time.monotonic() - begin
+        assert cancelled is not None
+        assert cancelled["state"] == "cancelled"
+        assert cancelled["message"] == "已取消安装"
+        assert elapsed < 1.5
+        release.set()
+        assert _wait_until(lambda: manager._active_job_id is None, timeout=5)
+        final = manager.get(job["id"])
+        assert final["state"] == "cancelled"
+    finally:
+        release.set()
+
+
+def test_index_tts_2_5_bigvgan_plan_excludes_training_artifacts():
+    for model_id in ("index_tts_2", "index_tts_2_5"):
+        resource = next(
+            resource
+            for resource in MODEL_INSTALL_PLANS[model_id]["resources"]
+            if resource.get("repo_id") == "nvidia/bigvgan_v2_22khz_80band_256x"
+        )
+        assert resource["allow_patterns"] == ["config.json", "bigvgan_generator.pt"]
+        assert "*discriminator*" in resource["ignore_patterns"]
+        assert ModelInstaller._matches_resource_patterns("config.json", resource) is True
+        assert ModelInstaller._matches_resource_patterns("bigvgan_generator.pt", resource) is True
+        assert (
+            ModelInstaller._matches_resource_patterns("bigvgan_discriminator_optimizer.pt", resource)
+            is False
+        )
+        assert (
+            ModelInstaller._matches_resource_patterns("bigvgan_generator_3msteps.pt", resource)
+            is False
+        )
+
+
+def test_hf_repo_total_bytes_applies_ignore_patterns(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    class FakeApi:
+        def __init__(self, **kwargs):
+            pass
+
+        def list_repo_tree(self, **_kwargs):
+            return [
+                SimpleNamespace(path="config.json", size=10),
+                SimpleNamespace(path="model.safetensors", size=100),
+                SimpleNamespace(path="conformer_shaw.pt", size=999),
+                SimpleNamespace(path="pytorch_model.bin", size=500),
+            ]
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
+    installer = ModelInstaller(tmp_path)
+    assert (
+        installer._hf_repo_total_bytes(
+            {
+                "repo_id": "facebook/w2v-bert-2.0",
+                "allow_patterns": ["*.json", "model.safetensors"],
+                "ignore_patterns": ["conformer_shaw.pt", "*.pt", "*.ckpt", "*.bin"],
+            }
+        )
+        == 110
+    )
+
+
+def test_modelscope_download_applies_include_and_ignore_patterns(tmp_path, monkeypatch):
+    from app.services.model_source import ModelSourceConfig
+
+    installer = ModelInstaller(tmp_path)
+    installer._source_config = ModelSourceConfig.from_mapping({"modelscope_enabled": True})
+    monkeypatch.setattr(
+        installer,
+        "_modelscope_repo_files",
+        lambda repo_id, revision: [
+            ("config.json", 10),
+            ("model.safetensors", 100),
+            ("conformer_shaw.pt", 999),
+        ],
+    )
+
+    def fake_download_file(url, part, size, resume_from, on_progress):
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"x" * size)
+        on_progress(size)
+        return size
+
+    monkeypatch.setattr(installer, "_download_modelscope_file", fake_download_file)
+    installer._download_modelscope_snapshot(
+        {
+            "kind": "hf_snapshot_local",
+            "repo_id": "facebook/w2v-bert-2.0",
+            "target": "models/w2v-filter-test",
+            "allow_patterns": ["*.json", "model.safetensors"],
+            "ignore_patterns": ["conformer_shaw.pt", "*.pt", "*.ckpt", "*.bin"],
+            "modelscope": {"repo_id": "facebook/w2v-bert-2.0", "revision": "master"},
+        },
+        lambda event: None,
+    )
+
+    target = tmp_path / "models/w2v-filter-test"
+    assert (target / "config.json").is_file()
+    assert (target / "model.safetensors").is_file()
+    assert not (target / "conformer_shaw.pt").exists()
+
+
+def test_hf_snapshot_local_progress_ignores_cache_and_unmatched_files(tmp_path, monkeypatch):
+    installer = ModelInstaller(tmp_path)
+    target = tmp_path / "models/index-tts-2_5/checkpoints/hf_cache/bigvgan"
+    total = 110
+
+    def snapshot_download(**kwargs):
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "config.json").write_bytes(b"x" * 10)
+        (target / "bigvgan_generator.pt").write_bytes(b"y" * 100)
+        # 模拟 .incomplete 临时文件与同一共享目录里其它模型的大文件
+        cache_dir = target / ".cache/huggingface/download"
+        cache_dir.mkdir(parents=True)
+        (cache_dir / "huge.incomplete").write_bytes(b"z" * 999)
+        (target / "unrelated.bin").write_bytes(b"w" * 500)
+
+    monkeypatch.setattr(installer, "_hf_module", lambda: (None, snapshot_download))
+    monkeypatch.setattr(installer, "_hf_repo_total_bytes", lambda resource: total)
+    events = []
+    installer._download_hf_snapshot_local(
+        {
+            "kind": "hf_snapshot_local",
+            "repo_id": "nvidia/bigvgan_v2_22khz_80band_256x",
+            "revision": "633ff708ed5b74903e86ff1298cf4a98e921c513",
+            "target": "models/index-tts-2_5/checkpoints/hf_cache/bigvgan",
+            "allow_patterns": ["config.json", "bigvgan_generator.pt"],
+            "ignore_patterns": ["*discriminator*", "*3msteps*"],
+        },
+        events.append,
+    )
+
+    completed = events[-1]
+    assert completed.fraction == 1.0
+    assert completed.transferred_bytes == total
+    assert completed.total_bytes == total
+    assert "完成" in completed.message
