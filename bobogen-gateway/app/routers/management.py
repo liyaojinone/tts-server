@@ -149,6 +149,7 @@ MODEL_CATALOG = [
             "models/index-tts-2_5/checkpoints/feat1.pt",
             "models/index-tts-2_5/checkpoints/feat2.pt",
             "models/index-tts-2_5/checkpoints/wav2vec2bert_stats.pt",
+            "models/index-tts-2_5/checkpoints/qwen0.6bemo4-merge/model.safetensors",
             "models/index-tts-2_5/checkpoints/hf_cache/w2v-bert-2.0/model.safetensors",
             "models/index-tts-2_5/checkpoints/hf_cache/campplus_cn_common.bin",
             "models/index-tts-2_5/checkpoints/hf_cache/bigvgan/bigvgan_generator.pt",

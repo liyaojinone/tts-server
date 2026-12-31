@@ -71,6 +71,22 @@ def env_flag(name: str, default: bool) -> bool:
 
 DEFAULT_MAX_REFERENCE_SECONDS = 8.0
 
+QWEN_EMO_DIR_NAME = "qwen0.6bemo4-merge"
+
+
+def qwen_emotion_dir() -> Path:
+    return INDEXTTS_MODEL_DIR / QWEN_EMO_DIR_NAME
+
+
+def qwen_emotion_weights_present() -> bool:
+    """检查提示词情绪模式依赖的 QwenEmotion 权重是否完整可用。"""
+    model_dir = qwen_emotion_dir()
+    if not model_dir.is_dir():
+        return False
+    if not (model_dir / "config.json").is_file():
+        return False
+    return (model_dir / "model.safetensors").is_file() or (model_dir / "pytorch_model.bin").is_file()
+
 
 def resolve_max_reference_seconds() -> float:
     raw = os.environ.get("INDEXTTS_MAX_REFERENCE_SECONDS")
@@ -237,6 +253,7 @@ class IndexTTS25Handler:
         self.tts = None
         self.ready = False
         self.last_error = None
+        self.qwen_emotion_loaded = False
         self.runtime_tuning: dict = {}
         profile_dir = os.environ.get("INDEXTTS_25_PROFILE_DIR")
         self.profile_store = ProfileStore(
@@ -339,6 +356,21 @@ class IndexTTS25Handler:
 
             pin_huggingface_cache()
 
+            # 提示词情绪控制依赖 QwenEmotion；默认开启。低显存档位会在构造完成后
+            # 由 offload_emotion_model 把该模型搬到 CPU，避免 6GB 显存溢出。
+            want_qwen_emo = env_flag("INDEXTTS_USE_QWEN_EMO", True)
+            qwen_present = qwen_emotion_weights_present()
+            use_qwen_emo = want_qwen_emo and qwen_present
+            if want_qwen_emo and not qwen_present:
+                message = (
+                    "QwenEmotion weights missing at "
+                    f"{qwen_emotion_dir()}; prompt emotion mode will report an actionable error "
+                    "until the model is reinstalled/repaired"
+                )
+                print(f">> {message}", flush=True)
+            elif not want_qwen_emo:
+                print(">> QwenEmotion disabled by INDEXTTS_USE_QWEN_EMO=false", flush=True)
+
             with pushd(INDEXTTS_REPO_DIR):
                 self.tts = IndexTTS2(
                     cfg_path=str(INDEXTTS_MODEL_DIR / "config.yaml"),
@@ -348,15 +380,28 @@ class IndexTTS25Handler:
                     use_deepspeed=env_flag("INDEXTTS_USE_DEEPSPEED", False),
                     use_accel=env_flag("INDEXTTS_USE_ACCEL", False),
                     use_torch_compile=env_flag("INDEXTTS_USE_TORCH_COMPILE", False),
-                    use_qwen_emo=env_flag("INDEXTTS_USE_QWEN_EMO", False),
+                    use_qwen_emo=use_qwen_emo,
                     device=os.environ.get("INDEXTTS_DEVICE") or None,
                 )
+            self.qwen_emotion_loaded = getattr(self.tts, "qwen_emo", None) is not None
             offload_emotion_model(self.tts)
             self.runtime_tuning = apply_runtime_tuning(self.tts)
             print(f">> runtime tuning (2.5): {self.runtime_tuning}", flush=True)
             self.ready = True
             self.last_error = None
         return self.tts
+
+    def _raise_emo_text_unavailable(self):
+        if not env_flag("INDEXTTS_USE_QWEN_EMO", True):
+            raise ValueError(
+                "IndexTTS 2.5 提示词情绪模式需要 QwenEmotion，但当前被 INDEXTTS_USE_QWEN_EMO=false 禁用；"
+                "请将其设为 true 后重启服务，或改用 emotion 标签/情感参考音频。"
+            )
+        raise ValueError(
+            "IndexTTS 2.5 提示词情绪模式需要 QwenEmotion 权重，但本地缺少完整文件："
+            f"{qwen_emotion_dir()}。请重新安装或修复 IndexTTS 2.5 模型以补齐 qwen0.6bemo4-merge，"
+            "或改用 emotion 标签/情感参考音频。"
+        )
 
     async def synthesize(self, request, reference_audio=None, reference_text=None):
         profile = None
@@ -444,6 +489,9 @@ class IndexTTS25Handler:
             for k in ("emo_vector", "use_emo_text", "emo_text", "emo_alpha"):
                 extra.pop(k, None)
 
+            if emotion["use_emo_text"] and getattr(tts, "qwen_emo", None) is None:
+                self._raise_emo_text_unavailable()
+
             glossary = normalize_request_glossary(extra.pop("glossary", None))
             if extra.get("repetition_penalty") is not None:
                 extra["repetition_penalty"] = float(extra["repetition_penalty"])
@@ -451,26 +499,31 @@ class IndexTTS25Handler:
             duration_factor = float(extra.pop("duration_factor", 1.0))
             text_normalization = bool(extra.pop("text_normalization", True))
 
-            with pushd(INDEXTTS_REPO_DIR):
-                with request_glossary(tts, glossary):
-                    tts.infer(
-                        spk_audio_prompt=str(ref_audio_path),
-                        text=request.text,
-                        output_path=output_path,
-                        lang=lang,
-                        emo_audio_prompt=str(emotion_audio_path) if emotion_audio_path else None,
-                        emo_alpha=emotion["emo_alpha"],
-                        emo_vector=emotion["emo_vector"],
-                        use_emo_text=emotion["use_emo_text"],
-                        emo_text=emotion["emo_text"],
-                        use_random=bool(extra.pop("use_random", False)),
-                        interval_silence=int(extra.pop("interval_silence", 200)),
-                        max_text_tokens_per_segment=int(extra.pop("max_text_tokens_per_segment", 120)),
-                        verbose=bool(extra.pop("verbose", False)),
-                        duration_factor=duration_factor,
-                        text_normalization=text_normalization,
-                        **extra,
-                    )
+            try:
+                with pushd(INDEXTTS_REPO_DIR):
+                    with request_glossary(tts, glossary):
+                        tts.infer(
+                            spk_audio_prompt=str(ref_audio_path),
+                            text=request.text,
+                            output_path=output_path,
+                            lang=lang,
+                            emo_audio_prompt=str(emotion_audio_path) if emotion_audio_path else None,
+                            emo_alpha=emotion["emo_alpha"],
+                            emo_vector=emotion["emo_vector"],
+                            use_emo_text=emotion["use_emo_text"],
+                            emo_text=emotion["emo_text"],
+                            use_random=bool(extra.pop("use_random", False)),
+                            interval_silence=int(extra.pop("interval_silence", 200)),
+                            max_text_tokens_per_segment=int(extra.pop("max_text_tokens_per_segment", 120)),
+                            verbose=bool(extra.pop("verbose", False)),
+                            duration_factor=duration_factor,
+                            text_normalization=text_normalization,
+                            **extra,
+                        )
+            except RuntimeError as exc:
+                if "requires QwenEmotion" in str(exc):
+                    self._raise_emo_text_unavailable()
+                raise
 
             postprocess_settings = postprocess.resolve_postprocess(request.parameters)
             if postprocess_settings is not None:

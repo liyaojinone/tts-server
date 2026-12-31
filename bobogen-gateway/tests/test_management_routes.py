@@ -190,6 +190,12 @@ def test_cosyvoice_catalog_requires_install_receipt():
         in indextts["required_paths"]
     )
 
+    indextts_25 = next(model for model in MODEL_CATALOG if model["id"] == "index_tts_2_5")
+    assert (
+        "models/index-tts-2_5/checkpoints/qwen0.6bemo4-merge/model.safetensors"
+        in indextts_25["required_paths"]
+    )
+
     campplus = next(model for model in MODEL_CATALOG if model["id"] == "campplus_speaker_diarization")
     assert campplus["weight_size"] == "约 400 MB"
     assert campplus["installation_environment"].endswith(

@@ -1490,6 +1490,24 @@ def _wait_until(predicate, timeout: float = 10.0) -> bool:
     return bool(predicate())
 
 
+def test_index_tts_2_5_checkpoint_snapshot_keeps_qwen_emotion_weights():
+    resource = next(
+        resource
+        for resource in MODEL_INSTALL_PLANS["index_tts_2_5"]["resources"]
+        if resource.get("repo_id") == "IndexTeam/IndexTTS-2.5"
+    )
+
+    assert resource["kind"] == "hf_snapshot_local"
+    assert resource["target"] == "models/index-tts-2_5/checkpoints"
+    assert "ignore_patterns" not in resource
+    assert ModelInstaller._matches_resource_patterns(
+        "qwen0.6bemo4-merge/model.safetensors", resource
+    ) is True
+    assert ModelInstaller._matches_resource_patterns(
+        "qwen0.6bemo4-merge/tokenizer.json", resource
+    ) is True
+
+
 def test_index_tts_2_5_w2v_bert_download_excludes_conformer_shaw():
     def w2v_resource(model_id: str) -> dict:
         return next(

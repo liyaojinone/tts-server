@@ -18,7 +18,7 @@ runtime:
     INDEXTTS_25_OUTPUT_DIR: ${BOBOGEN_ROOT}\models\index-tts-2_5\outputs
     INDEXTTS_25_PORT: "5115"
     INDEXTTS_USE_BF16: "true"
-    INDEXTTS_USE_QWEN_EMO: "false"
+    INDEXTTS_USE_QWEN_EMO: "true"
     PYTORCH_CUDA_ALLOC_CONF: "garbage_collection_threshold:0.85,max_split_size_mb:128"
     INDEXTTS_USE_CUDA_KERNEL: "false"
     INDEXTTS_USE_DEEPSPEED: "false"

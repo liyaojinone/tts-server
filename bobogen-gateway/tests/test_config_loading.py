@@ -290,6 +290,16 @@ def test_versioned_tts_provider_configs_use_distinct_ids_models_and_ports():
     assert voxcpm.runtime.env["VOXCPM_PORT"] == "5105"
 
 
+def test_index_tts_2_5_provider_enables_qwen_emotion_by_default():
+    from app.config import load_provider_configs
+
+    config_dir = Path(__file__).resolve().parents[1] / "configs" / "providers"
+    providers = {provider.provider_id: provider for provider in load_provider_configs(config_dir)}
+
+    provider = providers["index_tts_2_5"]
+    assert provider.runtime.env["INDEXTTS_USE_QWEN_EMO"] == "true"
+
+
 def _write_provider_config(
     path: Path,
     provider_id: str,

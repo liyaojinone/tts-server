@@ -713,6 +713,8 @@ MODEL_INSTALL_PLANS: dict[str, dict] = {
                 "repo_id": "IndexTeam/IndexTTS-2.5",
                 "revision": "c39ce5ba981572cb187443877ff559dfb246ce63",
                 "target": "models/index-tts-2_5/checkpoints",
+                # 必须完整下载快照：提示词情绪模式依赖快照内的
+                # qwen0.6bemo4-merge/ 权重，不能新增会过滤该目录的 ignore_patterns。
                 "modelscope": {"repo_id": "IndexTeam/IndexTTS-2.5", "revision": "master"},
             },
             # IndexTTS-2.5 运行时 infer_v2_5 直接读取 checkpoints/hf_cache 下的本地目录

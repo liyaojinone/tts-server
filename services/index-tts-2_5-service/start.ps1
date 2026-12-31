@@ -51,7 +51,7 @@ $env:HF_HUB_DISABLE_XET = if ($env:HF_HUB_DISABLE_XET) { $env:HF_HUB_DISABLE_XET
 Remove-Item Env:TRANSFORMERS_CACHE -ErrorAction SilentlyContinue
 
 $env:INDEXTTS_USE_BF16 = if ($env:INDEXTTS_USE_BF16) { $env:INDEXTTS_USE_BF16 } else { "true" }
-$env:INDEXTTS_USE_QWEN_EMO = if ($env:INDEXTTS_USE_QWEN_EMO) { $env:INDEXTTS_USE_QWEN_EMO } else { "false" }
+$env:INDEXTTS_USE_QWEN_EMO = if ($env:INDEXTTS_USE_QWEN_EMO) { $env:INDEXTTS_USE_QWEN_EMO } else { "true" }
 $env:PYTORCH_CUDA_ALLOC_CONF = if ($env:PYTORCH_CUDA_ALLOC_CONF) { $env:PYTORCH_CUDA_ALLOC_CONF } else { "garbage_collection_threshold:0.85,max_split_size_mb:128" }
 $env:INDEXTTS_USE_CUDA_KERNEL = if ($env:INDEXTTS_USE_CUDA_KERNEL) { $env:INDEXTTS_USE_CUDA_KERNEL } else { "false" }
 $env:INDEXTTS_USE_DEEPSPEED = if ($env:INDEXTTS_USE_DEEPSPEED) { $env:INDEXTTS_USE_DEEPSPEED } else { "false" }
