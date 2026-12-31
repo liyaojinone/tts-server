@@ -476,8 +476,8 @@
               </div>
             </div>`;
 
-          const descText = (state === 'incomplete' && !job)
-            ? `缺少核心运行依赖：${(model.missing_dependencies || []).join('、') || 'uvicorn'}；请点击右侧“···”→“修复资源”一键补装。`
+          const descText = ((model.missing_dependencies || []).length > 0 && !job)
+            ? `缺少核心运行依赖：${(model.missing_dependencies || []).join('、')}；请点击右侧“···”→“修复资源”一键补装。`
             : (isUpstream && !isRunning && state === 'ready'
               ? '环境已就绪。服务启动后，模型权重将在首次发起调用时由官方 SDK 自动下载并缓存，后续无需重复下载。'
               : (job ? job.message : model.disk_estimate));

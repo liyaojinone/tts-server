@@ -22,6 +22,22 @@ from app.services.model_installer import (
 )
 
 
+def _provision_venv_core_packages(venv_dir: Path) -> None:
+    """模拟 pip 成功安装核心依赖后的 site-packages 布局。"""
+    site_packages = venv_dir / "Lib" / "site-packages"
+    (site_packages / "uvicorn").mkdir(parents=True, exist_ok=True)
+    (site_packages / "fastapi").mkdir(parents=True, exist_ok=True)
+
+
+def _create_ready_venv(venv_dir: Path) -> Path:
+    python_exe = venv_dir / "Scripts/python.exe"
+    python_exe.parent.mkdir(parents=True, exist_ok=True)
+    python_exe.write_bytes(b"python")
+    (venv_dir / "pyvenv.cfg").write_text("home = test\n", encoding="utf-8")
+    _provision_venv_core_packages(venv_dir)
+    return python_exe
+
+
 def test_qwen3_install_plans_provision_weight_cache_resources():
     plan = MODEL_INSTALL_PLANS["qwen3_asr_0_6b"]
     assert plan["source"]["url"] == "https://github.com/QwenLM/Qwen3-ASR.git"
@@ -667,11 +683,12 @@ def test_installer_retries_dependencies_when_environment_is_incomplete(tmp_path,
 
     monkeypatch.setattr(installer, "_ensure_source", lambda source, progress: None)
     monkeypatch.setattr(installer, "_ensure_environment", lambda env, progress: venv_python)
-    monkeypatch.setattr(
-        installer,
-        "_run_command",
-        lambda args, cwd, progress, env=None: executed.append(args),
-    )
+
+    def fake_run_command(args, cwd, progress, env=None):
+        executed.append(args)
+        _provision_venv_core_packages(tmp_path / "services/cosyvoice-service/.venv")
+
+    monkeypatch.setattr(installer, "_run_command", fake_run_command)
     monkeypatch.setattr(installer, "_download_resource", lambda resource, progress: None)
 
     installer.run({"id": "cosyvoice2", "required_paths": []}, "repair", lambda event: None)
@@ -697,11 +714,12 @@ def test_repair_reruns_setup_even_when_receipt_exists(tmp_path, monkeypatch):
 
     monkeypatch.setattr(installer, "_ensure_source", lambda source, progress: None)
     monkeypatch.setattr(installer, "_ensure_environment", lambda env, progress: venv_python)
-    monkeypatch.setattr(
-        installer,
-        "_run_command",
-        lambda args, cwd, progress, env=None: executed.append(args),
-    )
+
+    def fake_run_command(args, cwd, progress, env=None):
+        executed.append(args)
+        _provision_venv_core_packages(tmp_path / "services/cosyvoice-service/.venv")
+
+    monkeypatch.setattr(installer, "_run_command", fake_run_command)
     monkeypatch.setattr(installer, "_download_resource", lambda resource, progress: None)
 
     installer.run({"id": "cosyvoice2", "required_paths": []}, "repair", lambda event: None)
@@ -713,9 +731,7 @@ def test_installer_early_returns_when_marker_already_present(tmp_path, monkeypat
     from app.services.model_installer import ModelInstaller
 
     installer = ModelInstaller(tmp_path)
-    venv_python = tmp_path / "services/cosyvoice-service/.venv/Scripts/python.exe"
-    venv_python.parent.mkdir(parents=True)
-    venv_python.write_bytes(b"python")
+    _create_ready_venv(tmp_path / "services/cosyvoice-service/.venv")
     marker = tmp_path / "runtime/model-install-state/cosyvoice2.json"
     marker.parent.mkdir(parents=True)
     marker.write_text("{}", encoding="utf-8")
@@ -1071,9 +1087,7 @@ def test_complete_repair_reuses_local_resources_without_downloading_again(tmp_pa
     marker_path.parent.mkdir(parents=True)
     marker_path.write_text("{}", encoding="utf-8")
 
-    venv_python = tmp_path / "services/tiger-dnr-service/.venv/Scripts/python.exe"
-    venv_python.parent.mkdir(parents=True)
-    venv_python.write_bytes(b"python")
+    _create_ready_venv(tmp_path / "services/tiger-dnr-service/.venv")
 
     installer = ModelInstaller(tmp_path)
     calls = []
@@ -1098,6 +1112,97 @@ def test_complete_repair_reuses_local_resources_without_downloading_again(tmp_pa
     assert calls == []
     assert dependency_runs == ["https://new-mirror.example.com"]
     assert any(event.step == "done" for event in events)
+
+
+@pytest.mark.parametrize("operation", ["download", "repair"])
+def test_missing_core_dependencies_is_not_short_circuited(tmp_path, monkeypatch, operation):
+    """权重完整 + 旧 marker 存在但 .venv 缺核心包时，必须补装依赖而不是早退。"""
+
+    venv_dir = tmp_path / "services/qwen3-tts-service/.venv"
+    venv_python = venv_dir / "Scripts/python.exe"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_bytes(b"python")
+    (venv_dir / "pyvenv.cfg").write_text("home = test\n", encoding="utf-8")
+    site_packages = venv_dir / "Lib/site-packages"
+    (site_packages / "pip").mkdir(parents=True)
+    (site_packages / "setuptools").mkdir()
+
+    checkpoints = tmp_path / "models/qwen3-tts/checkpoints"
+    checkpoints.mkdir(parents=True)
+    (checkpoints / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoints / "model.safetensors").write_bytes(b"weights")
+    marker = tmp_path / "runtime/model-install-state/qwen3_tts.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text('{"installed_at": "old"}', encoding="utf-8")
+
+    installer = ModelInstaller(tmp_path)
+    executed: list[list[str]] = []
+    downloads: list[dict] = []
+
+    monkeypatch.setattr(installer, "_ensure_source", lambda source, progress: None)
+    monkeypatch.setattr(
+        installer,
+        "_download_resource_with_isolation",
+        lambda resource, progress: downloads.append(resource),
+    )
+
+    def fake_run_command(args, cwd, progress, env=None):
+        executed.append(args)
+        if "install" in args:
+            _provision_venv_core_packages(venv_dir)
+
+    monkeypatch.setattr(installer, "_run_command", fake_run_command)
+
+    events: list[InstallProgress] = []
+    installer.run(
+        {
+            "id": "qwen3_tts",
+            "required_paths": ["models/qwen3-tts/checkpoints"],
+        },
+        operation,
+        events.append,
+    )
+
+    joined = [" ".join(command) for command in executed]
+    assert any(
+        "install" in command and "-e" in command and "qwen3-tts-service" in command
+        for command in joined
+    )
+    assert downloads == [], "已有权重完整时不应重复下载资源"
+    assert not any("资源已经完整，无需重复下载" in event.message for event in events)
+    assert '"installed_at": "old"' not in marker.read_text(encoding="utf-8")
+
+
+def test_missing_core_dependencies_failure_does_not_rewrite_marker(tmp_path, monkeypatch):
+    venv_dir = tmp_path / "services/qwen3-tts-service/.venv"
+    venv_python = venv_dir / "Scripts/python.exe"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_bytes(b"python")
+    (venv_dir / "pyvenv.cfg").write_text("home = test\n", encoding="utf-8")
+    (venv_dir / "Lib/site-packages/setuptools").mkdir(parents=True)
+
+    checkpoints = tmp_path / "models/qwen3-tts/checkpoints"
+    checkpoints.mkdir(parents=True)
+    (checkpoints / "model.safetensors").write_bytes(b"weights")
+    marker = tmp_path / "runtime/model-install-state/qwen3_tts.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text('{"installed_at": "old"}', encoding="utf-8")
+
+    installer = ModelInstaller(tmp_path)
+    monkeypatch.setattr(installer, "_ensure_source", lambda source, progress: None)
+    monkeypatch.setattr(installer, "_run_command", lambda *args, **kwargs: None)
+
+    with pytest.raises(ModelInstallError, match="仍缺少核心运行依赖"):
+        installer.run(
+            {
+                "id": "qwen3_tts",
+                "required_paths": ["models/qwen3-tts/checkpoints"],
+            },
+            "repair",
+            lambda event: None,
+        )
+
+    assert '"installed_at": "old"' in marker.read_text(encoding="utf-8")
 
 
 def test_gated_stable_audio_download_passes_stored_token_to_huggingface(tmp_path, monkeypatch):

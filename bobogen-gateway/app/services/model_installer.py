@@ -1234,7 +1234,7 @@ def is_resource_path_ready(repo_root: Path, relative_path: str) -> bool:
 
 
 # 独立 .venv 必须包含这些核心运行包，只有 Python 解释器但缺少依赖时
-# 标记为 incomplete，避免误报 ready 后启动空等超时。
+# 状态标记为 partial，避免误报 ready 后启动空等超时。
 VENV_CORE_PACKAGES: tuple[str, ...] = ("uvicorn", "fastapi")
 
 
@@ -1390,12 +1390,18 @@ class ModelInstaller:
         env_config = plan.get("environment")
         env_ready = True
         python_path = None
+        missing_dependencies: list[str] = []
         self._model_python_path = None
         if env_config:
             venv_dir = self._safe_path(env_config["venv_dir"])
             python_path = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             self._model_python_path = python_path
-            env_ready = python_path.is_file()
+            python_exists = python_path.is_file()
+            if python_exists:
+                missing_dependencies = self._missing_core_dependencies(python_path)
+            # .venv 缺少核心运行包时同样视为环境未就绪，绝不能因权重和旧
+            # marker 存在就短路返回；否则修复/安装不会重新执行依赖安装。
+            env_ready = python_exists and not missing_dependencies
 
         missing_paths = [
             path
@@ -1403,20 +1409,31 @@ class ModelInstaller:
             if not is_resource_path_ready(self.repo_root, path)
         ]
         marker_path = plan.get("installation_marker")
-        install_complete = marker_path is None or is_resource_path_ready(self.repo_root, marker_path)
+        marker_ready = marker_path is None or is_resource_path_ready(self.repo_root, marker_path)
+        install_complete = marker_ready and not missing_dependencies
+        resources_ready = not missing_paths and marker_ready
         if not missing_paths and env_ready and install_complete:
             if operation == "repair" and env_config:
                 # 修复：资源已就绪，只重跑环境依赖，补齐缺失的运行期依赖（不重下资源）
                 progress(InstallProgress("environment", "修复：重新安装依赖"))
                 python_path = self._ensure_environment(env_config, progress)
                 self._install_dependencies(env_config, python_path, progress, mirror=mirror)
+                self._verify_core_dependencies(python_path)
                 self._write_installation_marker(model_id, plan)
                 progress(InstallProgress("done", "安装完成"))
                 return
             self._write_installation_marker(model_id, plan)
             progress(InstallProgress("verify", "资源已经完整，无需重复下载；固定版本保持不变"))
             return
-        if not missing_paths and env_ready and not install_complete:
+        if not missing_paths and missing_dependencies:
+            progress(
+                InstallProgress(
+                    "environment",
+                    f"检测到虚拟环境缺少核心运行依赖（{'、'.join(missing_dependencies)}），"
+                    "跳过资源下载并补装依赖",
+                )
+            )
+        elif not missing_paths and env_ready and not install_complete:
             progress(InstallProgress("environment", "检测到未完成的安装，继续准备依赖"))
 
         if env_config:
@@ -1425,9 +1442,13 @@ class ModelInstaller:
 
             progress(InstallProgress("dependencies", "安装官方依赖"))
             self._install_dependencies(env_config, python_path, progress, mirror=mirror)
+            self._verify_core_dependencies(python_path)
 
         resources = plan.get("resources", [])
-        for index, resource in enumerate(resources, start=1):
+        if resources_ready:
+            # 权重资源与安装记录都已完整，只需补装依赖，跳过重复下载。
+            progress(InstallProgress("verify", "已有权重资源完整，跳过重复下载"))
+        for index, resource in enumerate([] if resources_ready else resources, start=1):
             self._check_cancelled()
             progress(InstallProgress("download", f"处理官方资源 {index}/{len(resources)}"))
             last_error: Exception | None = None
@@ -1477,6 +1498,23 @@ class ModelInstaller:
 
         self._write_installation_marker(model_id, plan)
         progress(InstallProgress("done", "安装完成"))
+
+    def _missing_core_dependencies(self, python_path: Path) -> list[str]:
+        resolved = python_path.resolve()
+        try:
+            relative = resolved.relative_to(self.repo_root).as_posix()
+        except ValueError:
+            return []
+        return find_missing_venv_core_packages(self.repo_root, relative)
+
+    def _verify_core_dependencies(self, python_path: Path) -> None:
+        if not python_path.is_file():
+            return
+        remaining = self._missing_core_dependencies(python_path)
+        if remaining:
+            raise ModelInstallError(
+                f"依赖安装完成后仍缺少核心运行依赖: {'、'.join(remaining)}"
+            )
 
     def _write_installation_marker(self, model_id: str, plan: dict) -> None:
         relative_path = plan.get("installation_marker")

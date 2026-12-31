@@ -871,7 +871,7 @@ def test_status_marks_venv_without_core_packages_as_incomplete(monkeypatch, tmp_
     model = next(model for model in MODEL_CATALOG if model["id"] == "qwen3_tts")
     detected = _detect_model(model)
 
-    assert detected["status"] == "incomplete"
+    assert detected["status"] == "partial"
     assert detected["missing_paths"] == []
     assert detected["missing_dependencies"] == ["uvicorn", "fastapi"]
 
@@ -908,5 +908,5 @@ def test_catalog_reports_incomplete_for_venv_missing_core_packages(monkeypatch, 
 
     assert response.status_code == 200
     qwen = next(model for model in response.json()["models"] if model["id"] == "qwen3_tts")
-    assert qwen["status"] == "incomplete"
+    assert qwen["status"] == "partial"
     assert qwen["missing_dependencies"] == ["uvicorn", "fastapi"]

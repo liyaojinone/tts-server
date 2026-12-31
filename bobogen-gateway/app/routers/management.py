@@ -578,7 +578,8 @@ def _detect_model(
             missing_paths.append(weights_marker)
 
     if missing_dependencies:
-        status = "incomplete"
+        # 与既有资源局部缺失状态保持一致：使用协议约定的 partial。
+        status = "partial"
     elif not missing_paths:
         status = "ready"
     elif len(missing_paths) == len(expected_paths):
