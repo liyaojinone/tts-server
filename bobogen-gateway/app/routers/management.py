@@ -10,6 +10,7 @@ from app.core.exceptions import GatewayError
 from app.services.model_installer import (
     ModelInstallError,
     ModelInstallManager,
+    find_missing_venv_core_packages,
     is_resource_path_ready,
 )
 from app.services.model_source import (
@@ -550,10 +551,15 @@ def _detect_model(
     environment_ready = not installation_environment or is_resource_path_ready(
         REPO_ROOT, installation_environment
     )
+    missing_dependencies: list[str] = []
     if installation_environment:
         expected_paths.append(installation_environment)
         if not environment_ready:
             missing_paths.append(installation_environment)
+        else:
+            missing_dependencies = find_missing_venv_core_packages(
+                REPO_ROOT, installation_environment
+            )
 
     installation_marker = model.get("installation_marker")
     if installation_marker:
@@ -571,7 +577,9 @@ def _detect_model(
         if not is_resource_path_ready(REPO_ROOT, weights_marker):
             missing_paths.append(weights_marker)
 
-    if not missing_paths:
+    if missing_dependencies:
+        status = "incomplete"
+    elif not missing_paths:
         status = "ready"
     elif len(missing_paths) == len(expected_paths):
         status = "missing"
@@ -628,11 +636,25 @@ def _detect_model(
         **_public_model(model),
         "status": status,
         "missing_paths": missing_paths,
+        "missing_dependencies": missing_dependencies,
         "configured_endpoint": endpoint,
         "runtime_weight_policy": runtime_weight_policy,
         "runtime_state": runtime_state,
         "process_status": runtime_state,
         "runtime_message": runtime_message,
+    }
+
+
+def _catalog_entry(
+    model: dict, source_config: ModelSourceConfig | None = None
+) -> dict:
+    detected = _detect_model(model, source_config=source_config)
+    return {
+        **_public_model(model),
+        "configured_endpoint": detected["configured_endpoint"],
+        "status": detected["status"],
+        "missing_paths": detected["missing_paths"],
+        "missing_dependencies": detected["missing_dependencies"],
     }
 
 
@@ -673,10 +695,7 @@ async def model_services_catalog(request: Request):
             "status": "running",
         },
         "models": [
-            {
-                **_public_model(model),
-                "configured_endpoint": _configured_endpoint(model, source_config),
-            }
+            _catalog_entry(model, source_config=source_config)
             for model in MODEL_CATALOG
         ],
     }

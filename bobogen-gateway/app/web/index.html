@@ -146,6 +146,7 @@
       .model-state { display: inline-flex; align-items: center; border-radius: 4px; padding: 3px 5px; background: #252b35; color: #aeb8c8; font-size: 10px; white-space: nowrap; }
       .model-state.ready { color: #a9e6c0; background: #183426; }
       .model-state.partial { color: #e2cb8e; background: #332b1b; }
+      .model-state.incomplete { color: #e2cb8e; background: #332b1b; }
       .model-state.missing { color: #e5a5a5; background: #382124; }
       .model-state.running { color: #b8c3ff; background: #20273a; }
 
@@ -431,7 +432,7 @@
             stateText = '运行中';
             stateClass = 'running';
           } else {
-            stateText = { ready: '已就绪', partial: '不完整', missing: '未准备' }[state] || '未检测';
+            stateText = { ready: '已就绪', partial: '不完整', incomplete: '安装不完整', missing: '未准备' }[state] || '未检测';
             stateClass = state;
           }
 
@@ -475,9 +476,11 @@
               </div>
             </div>`;
 
-          const descText = isUpstream && !isRunning && state === 'ready'
-            ? '环境已就绪。服务启动后，模型权重将在首次发起调用时由官方 SDK 自动下载并缓存，后续无需重复下载。'
-            : (job ? job.message : model.disk_estimate);
+          const descText = (state === 'incomplete' && !job)
+            ? `缺少核心运行依赖：${(model.missing_dependencies || []).join('、') || 'uvicorn'}；请点击右侧“···”→“修复资源”一键补装。`
+            : (isUpstream && !isRunning && state === 'ready'
+              ? '环境已就绪。服务启动后，模型权重将在首次发起调用时由官方 SDK 自动下载并缓存，后续无需重复下载。'
+              : (job ? job.message : model.disk_estimate));
 
           return `
             <article class="model-row">

@@ -1233,6 +1233,64 @@ def is_resource_path_ready(repo_root: Path, relative_path: str) -> bool:
     return False
 
 
+# 独立 .venv 必须包含这些核心运行包，只有 Python 解释器但缺少依赖时
+# 标记为 incomplete，避免误报 ready 后启动空等超时。
+VENV_CORE_PACKAGES: tuple[str, ...] = ("uvicorn", "fastapi")
+
+
+def find_venv_site_packages(
+    repo_root: Path, installation_environment: str
+) -> Path | None:
+    """定位虚拟环境的 site-packages 目录，不执行子进程。"""
+    root = repo_root.resolve()
+    python_path = (root / installation_environment).resolve()
+    try:
+        python_path.relative_to(root)
+    except ValueError:
+        return None
+    venv_dir = python_path.parent.parent
+    candidates = [venv_dir / "Lib" / "site-packages"]
+    lib_dir = venv_dir / "lib"
+    if lib_dir.is_dir():
+        candidates.extend(
+            sorted(path for path in lib_dir.glob("python*/site-packages") if path.is_dir())
+        )
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def find_missing_venv_core_packages(
+    repo_root: Path,
+    installation_environment: str,
+    packages: Iterable[str] = VENV_CORE_PACKAGES,
+) -> list[str]:
+    """返回 site-packages 中缺失的核心运行包名称；目录不存在时全部视为缺失。"""
+    site_packages = find_venv_site_packages(repo_root, installation_environment)
+    if site_packages is None:
+        return list(packages)
+    try:
+        names = {entry.name.lower() for entry in site_packages.iterdir()}
+    except OSError:
+        return list(packages)
+
+    missing: list[str] = []
+    for package in packages:
+        normalized = package.lower().replace("_", "-")
+        module_name = normalized.replace("-", "_")
+        if module_name in names or f"{module_name}.py" in names:
+            continue
+        prefix = f"{normalized}-"
+        if any(
+            name.startswith(prefix) and name.endswith(".dist-info")
+            for name in names
+        ):
+            continue
+        missing.append(package)
+    return missing
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 

@@ -244,6 +244,9 @@ def test_qwen_shared_repository_does_not_mark_unselected_variants_as_installed(
     small_python = tmp_path / "services/qwen3-asr-service/.venv/Scripts/python.exe"
     small_python.parent.mkdir(parents=True)
     small_python.write_bytes(b"python")
+    small_site_packages = tmp_path / "services/qwen3-asr-service/.venv/Lib/site-packages"
+    (small_site_packages / "uvicorn").mkdir(parents=True)
+    (small_site_packages / "fastapi").mkdir()
     weights_dir = tmp_path / "runtime/model-install-state"
     weights_dir.mkdir(parents=True)
     (weights_dir / "qwen3_asr_0_6b.weights.json").write_text(
@@ -498,7 +501,7 @@ def test_management_status_exposes_detection_and_console_data():
     assert status_payload["service"]["status"] in {"running", "ready"}
     assert status_payload["models"]
     for model in status_payload["models"]:
-        assert model["status"] in {"ready", "partial", "missing"}
+        assert model["status"] in {"ready", "partial", "missing", "incomplete"}
         assert isinstance(model["missing_paths"], list)
 
     assert logs_response.status_code == 200
@@ -843,3 +846,67 @@ def test_management_warmup_endpoint_surfaces_provider_connection_errors(monkeypa
 
     assert response.status_code == 502
     assert "ReadError" in response.json()["detail"]
+
+
+def test_status_marks_venv_without_core_packages_as_incomplete(monkeypatch, tmp_path):
+    import app.routers.management as management
+    from app.routers.management import MODEL_CATALOG, _detect_model
+
+    monkeypatch.setattr(management, "REPO_ROOT", tmp_path)
+
+    checkpoints = tmp_path / "models/qwen3-tts/checkpoints"
+    checkpoints.mkdir(parents=True)
+    (checkpoints / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoints / "model.safetensors").write_text("weights", encoding="utf-8")
+    marker = tmp_path / "runtime/model-install-state/qwen3_tts.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("{}", encoding="utf-8")
+    python_exe = tmp_path / "services/qwen3-tts-service/.venv/Scripts/python.exe"
+    python_exe.parent.mkdir(parents=True)
+    python_exe.write_bytes(b"python")
+    site_packages = tmp_path / "services/qwen3-tts-service/.venv/Lib/site-packages"
+    (site_packages / "pip").mkdir(parents=True)
+    (site_packages / "setuptools").mkdir()
+
+    model = next(model for model in MODEL_CATALOG if model["id"] == "qwen3_tts")
+    detected = _detect_model(model)
+
+    assert detected["status"] == "incomplete"
+    assert detected["missing_paths"] == []
+    assert detected["missing_dependencies"] == ["uvicorn", "fastapi"]
+
+    (site_packages / "uvicorn").mkdir()
+    (site_packages / "fastapi-0.115.0.dist-info").mkdir()
+    detected_ready = _detect_model(model)
+    assert detected_ready["status"] == "ready"
+    assert detected_ready["missing_dependencies"] == []
+
+
+def test_catalog_reports_incomplete_for_venv_missing_core_packages(monkeypatch, tmp_path):
+    from fastapi.testclient import TestClient
+
+    import app.routers.management as management
+    from app.main import create_app
+
+    monkeypatch.setattr(management, "REPO_ROOT", tmp_path)
+
+    checkpoints = tmp_path / "models/qwen3-tts/checkpoints"
+    checkpoints.mkdir(parents=True)
+    (checkpoints / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoints / "model.safetensors").write_text("weights", encoding="utf-8")
+    marker = tmp_path / "runtime/model-install-state/qwen3_tts.json"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("{}", encoding="utf-8")
+    python_exe = tmp_path / "services/qwen3-tts-service/.venv/Scripts/python.exe"
+    python_exe.parent.mkdir(parents=True)
+    python_exe.write_bytes(b"python")
+    site_packages = tmp_path / "services/qwen3-tts-service/.venv/Lib/site-packages"
+    (site_packages / "pip").mkdir(parents=True)
+    (site_packages / "setuptools").mkdir()
+
+    response = TestClient(create_app()).get("/api/model-services/catalog")
+
+    assert response.status_code == 200
+    qwen = next(model for model in response.json()["models"] if model["id"] == "qwen3_tts")
+    assert qwen["status"] == "incomplete"
+    assert qwen["missing_dependencies"] == ["uvicorn", "fastapi"]

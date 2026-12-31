@@ -257,3 +257,136 @@ def test_gptsovits_clone_status_returns_ready_for_existing_profile(tmp_path, mon
     assert status_response.status_code == 200
     assert status_response.json()["status"] == "ready"
     assert status_response.json()["voice_id"] == "status-voice"
+
+
+def _write_test_wav(path: Path, duration_seconds: float, sample_rate: int = 16000) -> None:
+    import wave
+
+    frames = int(round(duration_seconds * sample_rate))
+    with wave.open(str(path), "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(sample_rate)
+        writer.writeframes(b"\x00\x00" * frames)
+
+
+def _install_fake_soundfile(monkeypatch):
+    import sys
+    import types
+
+    fake = types.ModuleType("soundfile")
+
+    def fake_write(path, data, samplerate, format="WAV"):
+        Path(path).write_bytes(b"RIFF-fake-audio")
+
+    fake.write = fake_write
+    monkeypatch.setitem(sys.modules, "soundfile", fake)
+    return fake
+
+
+def test_gptsovits_rejects_reference_audio_shorter_than_three_seconds_with_400(tmp_path, monkeypatch):
+    from app.main import create_app
+
+    reference = tmp_path / "short.wav"
+    _write_test_wav(reference, 2.5)
+    client = TestClient(create_app())
+
+    response = client.post(
+        "/v1/synthesize",
+        json={
+            "text": "你好",
+            "voice_id": "default",
+            "language": "zh",
+            "parameters": {"reference_audio": str(reference), "reference_text": "参考文本"},
+            "output": {"format": "wav"},
+        },
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "REFERENCE_AUDIO_TOO_SHORT"
+    assert "不少于 3 秒" in error["message"]
+    assert "2.5s" in error["message"]
+
+
+@pytest.mark.parametrize("duration", [10.46, 10.69])
+def test_gptsovits_trims_reference_audio_longer_than_9_8_seconds(tmp_path, monkeypatch, caplog, duration):
+    from app import handler as handler_module
+    from app.main import create_app
+
+    reference = tmp_path / f"long-{duration}.wav"
+    _write_test_wav(reference, duration)
+    _install_fake_soundfile(monkeypatch)
+
+    captured = {}
+
+    class FakePipeline:
+        def run(self, request):
+            ref_path = Path(request["ref_audio_path"])
+            captured["ref_audio_path"] = ref_path
+            captured["existed_during_run"] = ref_path.is_file()
+            captured["duration"] = handler_module.probe_audio_duration(ref_path)
+            return [(24000, [0.0, 0.0])]
+
+    monkeypatch.setattr(
+        handler_module.GPTSoVITSHandler,
+        "_ensure_pipeline",
+        lambda self: FakePipeline(),
+    )
+
+    client = TestClient(create_app())
+    with caplog.at_level("INFO"):
+        response = client.post(
+            "/v1/synthesize",
+            json={
+                "text": "你好",
+                "voice_id": "default",
+                "language": "zh",
+                "parameters": {"reference_audio": str(reference), "reference_text": "参考文本"},
+                "output": {"format": "wav"},
+            },
+        )
+
+    assert response.status_code == 200
+    assert captured["existed_during_run"] is True
+    assert captured["ref_audio_path"] != reference
+    assert abs(captured["duration"] - 9.5) < 0.05
+    assert not captured["ref_audio_path"].exists(), "截取后的临时参考音频必须在推理结束后清理"
+    assert "截取前 9.5s" in caplog.text
+
+
+def test_gptsovits_keeps_reference_audio_within_duration_limit(tmp_path, monkeypatch):
+    from app import handler as handler_module
+    from app.main import create_app
+
+    reference = tmp_path / "within-limit.wav"
+    _write_test_wav(reference, 5.0)
+    _install_fake_soundfile(monkeypatch)
+
+    captured = {}
+
+    class FakePipeline:
+        def run(self, request):
+            captured["ref_audio_path"] = request["ref_audio_path"]
+            return [(24000, [0.0])]
+
+    monkeypatch.setattr(
+        handler_module.GPTSoVITSHandler,
+        "_ensure_pipeline",
+        lambda self: FakePipeline(),
+    )
+
+    client = TestClient(create_app())
+    response = client.post(
+        "/v1/synthesize",
+        json={
+            "text": "你好",
+            "voice_id": "default",
+            "language": "zh",
+            "parameters": {"reference_audio": str(reference), "reference_text": "参考文本"},
+            "output": {"format": "wav"},
+        },
+    )
+
+    assert response.status_code == 200
+    assert captured["ref_audio_path"] == str(reference)
